@@ -1127,7 +1127,7 @@ test('connection inputs and permission arrays are detached before asynchronous a
   assert.equal(sent, 'external/toniebox/SYNTHETIC-MAC/app-control/playback');
   assert.deepEqual(await f.transport.publishPlayback('OTHER', 'play'), publishFailed('not-authorised'));
 });
-for (const [code, reason] of [[0, undefined], [16, 'no-subscribers'], [135, 'broker-refused'], [151, 'broker-refused']]) {
+for (const [code, reason] of [[0, undefined], [16, undefined], ...[128, 131, 135, 144, 145, 151, 153].map(code => [code, 'broker-refused'])]) {
   test('PUBACK classification ' + code, async t => {
     const f = await playbackFixture(t), p = f.publish(); f.ackPublish(code);
     assert.deepEqual(await p, reason ? publishFailed(reason, 'uncertain') : brokerAccepted);
@@ -1142,6 +1142,37 @@ for (const reasonCode of [1, 255, -1, NaN, 0.5, '0', null]) {
     assert.equal(f.jobs.size, 0);
   });
 }
+for (const order of ['ack-first', 'callback-first']) {
+  for (const failed of [false, true]) {
+    test('PUBACK 16 requires successful callback: ' + order + ', failed=' + failed, async t => {
+      const f = await playbackFixture(t), p = f.publish(); let settled = false; void p.then(() => {
+        settled = true;
+      });
+      const ack = () => f.client.emit('packetreceive', { cmd: 'puback', messageId: 100, reasonCode: 16 });
+      const callback = () => f.sent[0].callback(failed ? new Error('SYNTHETIC_PRIVATE') : null);
+      if (order === 'ack-first') {
+        ack();
+      } else {
+        callback();
+      }
+      await nextTurn(); assert.equal(settled, order === 'callback-first' && failed);
+      if (order === 'ack-first') {
+        callback();
+      } else {
+        ack();
+      }
+      assert.deepEqual(await p, failed ? publishFailed('publish-error', 'uncertain') : brokerAccepted);
+      assert.equal(f.jobs.size, 0); assert.equal(f.sent.length, 1);
+    });
+  }
+}
+test('PUBACK 16 without callback remains bounded by the acknowledgement deadline', async t => {
+  const f = await playbackFixture(t), p = f.publish();
+  f.client.emit('packetreceive', { cmd: 'puback', messageId: 100, reasonCode: 16 });
+  f.advance(3000); assert.deepEqual(await p, publishFailed('timeout', 'uncertain'));
+  f.sent[0].callback(null); assert.equal(f.jobs.size, 0); assert.equal(f.sent.length, 1);
+});
+
 test('callback alone and wrong-id ACK cannot claim acceptance; missing ACK times out', async t => {
   const f = await playbackFixture(t), p = f.publish(); let settled = false; void p.then(() => {
     settled = true;
@@ -1278,7 +1309,7 @@ async function realPlaybackFixture(t) {
   };
 }
 for (const action of ['play', 'pause']) {
-  for (const [code, reason] of [[0, undefined], [16, 'no-subscribers'], [128, 'broker-refused'], [135, 'broker-refused'], [151, 'broker-refused']]) {
+  for (const [code, reason] of [[0, undefined], [16, undefined], [128, 'broker-refused'], [135, 'broker-refused'], [151, 'broker-refused']]) {
     test('real MQTT.js expiring ' + action + ' QoS-1 PUBACK classification ' + code, async t => {
       const f = await realPlaybackFixture(t);
       const respond = f.socket.respond;

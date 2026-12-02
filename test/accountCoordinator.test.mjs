@@ -1578,3 +1578,21 @@ test('synchronous publication admission cannot launder pre-dispatch state into c
   f.send('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: false });
   assert.deepEqual(await p, { ok: true, outcome: 'confirmed' });
 });
+
+for (const order of ['failure-first', 'state-first']) {
+  test('negative publication cannot become physical success: ' + order, async () => {
+    const f = await playbackFixture(); f.seed(); const p = f.request();
+    const state = () => f.send('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: false });
+    if (order === 'state-first') {
+      state();
+    }
+    f.publications[0].resolve({ ok: false, reason: 'broker-refused', delivery: 'uncertain' });
+    assert.deepEqual(await p, playbackFailure('broker-refused', 'uncertain'));
+    if (order === 'failure-first') {
+      state();
+    }
+    assert.equal(f.c.getDevice('SYNTHETIC_A').playback, 'playing');
+    assert.deepEqual(await p, playbackFailure('broker-refused', 'uncertain'));
+    assert.equal(f.publications.length, 1); f.c.stop();
+  });
+}
