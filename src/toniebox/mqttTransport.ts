@@ -281,13 +281,13 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
       return;
     }
     const reason = p.acknowledgement;
-    if (reason === 16) {
-      settlePublication(p, publishFailure('no-subscribers', true));
-    } else if (reason !== undefined && reason !== 0) {
+    // MQTT 5 reason 16 accepts publication without matching subscribers;
+    // fresh physical confirmation remains the command coordinator's responsibility.
+    if (reason !== undefined && reason !== 0 && reason !== 16) {
       settlePublication(p, publishFailure('broker-refused', true));
     } else if (p.callbackFailed) {
       settlePublication(p, publishFailure('publish-error', true));
-    } else if (reason === 0) {
+    } else if (reason === 0 || reason === 16) {
       settlePublication(p, { ok: true, acknowledgement: 'broker' });
     }
     // A callback without a matching PUBACK is not success; the deadline still applies.
