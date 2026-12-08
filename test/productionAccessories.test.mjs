@@ -37,17 +37,27 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
   }
   // HAP itself debounces service configuration. No real timer or socket is started.
   const scheduled = new Map();
+  const presentationTimers = new Set();
+  let allowPresentationTimers = false;
   const schedule = (fn, ms, ...args) => {
-    if (ms !== 1000) {
+    if (ms !== 1000 && !(allowPresentationTimers && Number.isFinite(ms) && ms > 0 && ms <= 10000)) {
       deny();
     }
     const timer = { unref() {
       return timer;
-    } }; scheduled.set(timer, () => fn(...args)); return timer;
+    } };
+    scheduled.set(timer, () => fn(...args));
+    if (ms !== 1000) {
+      presentationTimers.add(timer);
+    }
+    return timer;
   };
   for (const object of [globalThis, timers]) {
     t.mock.method(object, 'setTimeout', schedule);
-    t.mock.method(object, 'clearTimeout', timer => scheduled.delete(timer));
+    t.mock.method(object, 'clearTimeout', timer => {
+      presentationTimers.delete(timer);
+      return scheduled.delete(timer);
+    });
   }
   syncBuiltinESMExports();
   const root = dirname(dirname(createRequire(import.meta.url).resolve('homebridge')));
@@ -729,10 +739,10 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
     await drain(); assert.equal(count, 1);
     await f.target().handleSetRequest(C.TargetMediaState.PLAY); assert.equal(f.commands.length, 2);
   });
-  await t.test('transport display grace is not used as command authority or target read evidence', async () => {
+  await t.test('transport display grace retains feedback but never grants command authority', async () => {
     const f = await controls(() => ({ ok: false, reason: 'not-ready', delivery: 'not-dispatched' }));
     f.observation.transport.status = 'disconnected'; f.observation.playback = 'unknown'; await f.refresh();
-    assert.equal(f.current().value, C.CurrentMediaState.PLAY); await unavailable(f.target());
+    assert.equal(f.current().value, C.CurrentMediaState.PLAY); assert.equal(await f.target().handleGetRequest(), C.TargetMediaState.PLAY);
     await assert.rejects(f.target().handleSetRequest(C.TargetMediaState.PAUSE), e => e === H.SERVICE_COMMUNICATION_FAILURE);
     assert.equal(f.commands.length, 1); // Coordinator, never the grace display, decides admission.
     f.manager.stop(); assert.equal(f.jobs.size, 0);
@@ -798,6 +808,7 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
       const message = (topic, payload, retained = false) => lane.onMessage({ routeId: 'SYNTHETIC_ROUTE',
         topic: 'external/toniebox/' + mac + '/' + topic, payload: new TextEncoder().encode(JSON.stringify(payload)),
         session: status.session, retained, duplicate: false, qos: 1, receivedAtMs: ++now });
+      allowPresentationTimers = enabled;
       try {
         platform.configureAccessory(); host.emit('didFinishLaunching'); await drain(); await coordinator.discover(); await drain();
         message('online-state', { onlineState: 'connected' });
@@ -820,14 +831,17 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
           // These flags remain inactive, not empty/Off. The real backend supplies the interpretation.
           for (const flag of ['blocked', 'downloading', 'ended']) {
             message('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: false, [flag]: true }); await drain();
-            assert.equal(coordinator.getDevice('SYNTHETIC_ROUTE').playback, 'inactive'); await unavailable(on);
+            assert.equal(coordinator.getDevice('SYNTHETIC_ROUTE').playback, 'inactive');
+            assert.equal(await on.handleGetRequest(), false);
+            await unavailable(target);
           }
           message('playback/state', { tonie: null }); await drain();
           status = { phase: 'ready', connected: true, session: 2 }; lane.onStatus(status);
           message('online-state', { onlineState: 'connected' });
           assert.equal(coordinator.getDevice('SYNTHETIC_ROUTE').playback, 'unknown');
-          const staleRead = unavailable(on); // GET runs synchronously, before the new-session playback below.
-          message('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: false }); await staleRead; await drain();
+          const retainedRead = on.handleGetRequest(); // Last confirmed Off; not new-session command evidence.
+          message('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: false });
+          assert.equal(await retainedRead, false); await drain();
           await target.handleSetRequest(C.TargetMediaState.PLAY); assert.equal(calls.length, 0); // Real no-op admission.
           let settled = false;
           const pause = f.accessory().getService(S.Switch).getCharacteristic(C.On).handleSetRequest(false).then(() => {
@@ -853,8 +867,10 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
           assert.equal(calls.length, 3); // No replay across credential replacement.
         }
       } finally {
+        allowPresentationTimers = false;
         host.emit('shutdown'); coordinator?.stop();
       }
+      assert.equal(presentationTimers.size, 0);
       assert.equal(jobs.size, 0);
     });
   }
@@ -889,7 +905,7 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
   for (const state of ['playing', 'paused', 'empty', 'unknown', 'inactive']) {
     await t.test('Switch authoritative read: ' + state, async () => {
       const f = await controls(); f.observation.playback = state; await f.refresh();
-      if (['playing', 'paused', 'empty'].includes(state)) {
+      if (['playing', 'paused', 'empty', 'inactive'].includes(state)) {
         assert.equal(await switchOn(f).handleGetRequest(), state === 'playing');
       } else {
         await unavailable(switchOn(f));
@@ -928,7 +944,14 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
           mode === 'last-known' ? 'last-known' : 'current');
       }
       await f.refresh(); await failure; pending.resolve({ ok: true, outcome: 'confirmed' }); await drain();
-      await unavailable(on); assert.equal(f.commands.length, 1); f.manager.stop(); assert.equal(f.jobs.size, 0);
+      if (mode === 'offline') {
+        assert.equal(await on.handleGetRequest(), true);
+        await f.elapse(10000);
+        await unavailable(on);
+      } else {
+        await unavailable(on);
+      }
+      assert.equal(f.commands.length, 1); f.manager.stop(); assert.equal(f.jobs.size, 0);
     });
   }
   await t.test('Switch rejects malformed inputs and maps true to play with exact identity', async () => {
@@ -1067,18 +1090,699 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
       g.observation.playback = state; await g.refresh(); assert.deepEqual(other.values(), [state === 'playing']);
     });
   }
-  for (const mode of ['unknown', 'inactive', 'offline', 'disconnected', 'session', 'revoked', 'missing', 'last-known', 'identity']) {
+  await t.test('Production Switch availability: bounded holds, session replacement and offline rejection', async () => {
+    let f;
+
+    try {
+      f = await controls();
+      const on = switchOn(f);
+
+      const report = (onlineState, retained = false, session = 1) => {
+        f.observation.state.topics['online-state'] = {
+          value: { onlineState }, retained, session, receivedAtMs: f.time,
+        };
+        f.observation.freshness['online-state'] =
+          retained ? 'retained' : 'observed';
+        f.observation.playback = 'unknown';
+        f.observation.state.playbackNeedsLiveUpdate = true;
+      };
+
+      const playing = () => {
+        f.observation.playback = 'playing';
+        f.observation.state.playbackNeedsLiveUpdate = false;
+      };
+
+      const disconnect = () => {
+        f.observation.transport.status = 'disconnected';
+        f.observation.playback = 'unknown';
+      };
+
+      const connect = session => {
+        f.observation.transport.status = 'connected';
+        f.observation.transport.session = session;
+      };
+
+      assert.equal(await on.handleGetRequest(), true);
+
+      // Arbitrary unknown state is still an error.
+      report('connected');
+      await f.refresh();
+      await unavailable(on);
+
+      // Normal power cycle.
+      report('offline');
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+      await unknown(f.current());
+      await unavailable(f.target());
+
+      // Known offline writes are rejected without entering the coordinator.
+      await assert.rejects(
+        on.handleSetRequest(true),
+        e => e === H.NOT_ALLOWED_IN_CURRENT_STATE,
+      );
+      assert.equal(f.commands.length, 0);
+      assert.equal(await on.handleGetRequest(), false);
+
+      report('connected');
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      f.time += 1700;
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      playing();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+      assert.equal(on.statusCode, H.SUCCESS);
+      assert.equal(f.jobs.size, 0);
+
+      // Brief transport interruption while playing.
+      disconnect();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      f.time += 2000;
+      connect(2);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      report('connected', true, 2);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      playing();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+      assert.equal(f.jobs.size, 0);
+
+      // Offline presentation survives MQTT session replacement.
+      report('offline', false, 2);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      disconnect();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      f.time += 2000;
+      connect(3);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      report('offline', true, 3);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      await assert.rejects(
+        on.handleSetRequest(true),
+        e => e === H.NOT_ALLOWED_IN_CURRENT_STATE,
+      );
+      assert.equal(f.commands.length, 0);
+
+      // Wake following a retained current-session offline report.
+      report('connected', false, 3);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      f.time += 1700;
+      playing();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+      assert.equal(f.jobs.size, 0);
+
+      // Stalled normal startup expires at five seconds.
+      report('offline', false, 3);
+      await f.refresh();
+
+      report('connected', false, 3);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      f.time += 4999;
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      await f.elapse(1);
+      await unavailable(on);
+
+      playing();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      // Repeated disconnects and sessions cannot extend transport grace.
+      disconnect();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      f.time += 4000;
+      connect(4);
+      report('connected', true, 4);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      f.time += 4000;
+      disconnect();
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      connect(5);
+      report('connected', true, 5);
+      await f.refresh();
+
+      f.time += 1999;
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), true);
+
+      await f.elapse(1);
+      await unavailable(on);
+      assert.equal(f.jobs.size, 0);
+
+      // Repeated refresh does not resurrect an expired hold.
+      await f.refresh();
+      await unavailable(on);
+
+      // Backend-confirmed inactive remains Off.
+      report('connected', false, 5);
+      f.observation.playback = 'inactive';
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      // Invalid identity cannot inherit presentation authority.
+      f.observation.state.identity.id = 'WRONG_DEVICE';
+      await f.refresh();
+      await unavailable(on);
+
+      f.observation.state.identity.id = 'SYNTHETIC_ROUTE';
+      report('offline', false, 4);
+      await f.refresh();
+      await unavailable(on);
+
+      // Revocation cancels all presentation holds.
+      report('offline', true, 5);
+      await f.refresh();
+      assert.equal(await on.handleGetRequest(), false);
+
+      disconnect();
+      await f.refresh();
+
+      const obsolete = [...f.jobs].map(job => job.fn);
+
+      f.inventory = { authority: 'none', devices: [] };
+      await f.refresh();
+      await unavailable(on);
+
+      for (const callback of obsolete) {
+        callback();
+      }
+
+      await f.refresh();
+      await unavailable(on);
+
+      assert.equal(f.commands.length, 0);
+    } finally {
+      f?.manager.stop();
+    }
+  });
+
+  await t.test('Production target availability: bounded target grace and genuine-error recovery', async () => {
+    let f;
+
+    try {
+      f = await controls(() => ({
+        ok: false,
+        reason: 'not-ready',
+        delivery: 'not-dispatched',
+      }));
+
+      const target = f.target();
+      const on = switchOn(f);
+      const T = C.TargetMediaState;
+
+      const report = (onlineState, session, retained = false) => {
+        f.observation.state.topics['online-state'] = {
+          value: { onlineState },
+          retained,
+          session,
+          receivedAtMs: f.time,
+        };
+
+        f.observation.freshness['online-state'] =
+          retained ? 'retained' : 'observed';
+
+        f.observation.playback = 'unknown';
+        f.observation.state.playbackNeedsLiveUpdate = true;
+      };
+
+      const confirmed = state => {
+        f.observation.playback = state;
+        f.observation.state.playbackNeedsLiveUpdate = false;
+      };
+
+      const disconnect = () => {
+        f.observation.transport.status = 'disconnected';
+        f.observation.playback = 'unknown';
+      };
+
+      const connect = session => {
+        f.observation.transport.status = 'connected';
+        f.observation.transport.session = session;
+      };
+
+      const events = [];
+
+      target.on('change', change => {
+        if (change.reason === 'event') {
+          events.push(change.newValue);
+        }
+      });
+
+      // Establish all three presentation values.
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+      assert.equal(await on.handleGetRequest(), true);
+      assert.equal(await f.current().handleGetRequest(), C.CurrentMediaState.PLAY);
+
+      // Ordinary interruption does not poison the target.
+      disconnect();
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+      assert.equal(await on.handleGetRequest(), true);
+      assert.equal(target.statusCode, H.SUCCESS);
+
+      // Presentation grace does not acknowledge an unavailable command.
+      await assert.rejects(
+        target.handleSetRequest(T.PAUSE),
+        e => e === H.SERVICE_COMMUNICATION_FAILURE,
+      );
+
+      assert.equal(f.commands.length, 1);
+      assert.equal(f.commands[0].action, 'pause');
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+
+      // Exercise an early timer callback.
+      await f.elapse(1000);
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+
+      f.time += 1000;
+      connect(2);
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+
+      report('connected', 2, true);
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+
+      confirmed('playing');
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+      assert.equal(await on.handleGetRequest(), true);
+      assert.equal(f.jobs.size, 0);
+
+      // Retain PAUSE as well as PLAY.
+      confirmed('paused');
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PAUSE);
+
+      disconnect();
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PAUSE);
+
+      // Repeated transport/session changes must not extend grace.
+      f.time += 4000;
+      connect(3);
+      report('connected', 3, true);
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PAUSE);
+
+      f.time += 4000;
+      disconnect();
+      await f.refresh();
+
+      connect(4);
+      report('connected', 4, true);
+      await f.refresh();
+
+      f.time += 1999;
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PAUSE);
+
+      await f.elapse(1);
+      await unavailable(target);
+
+      await f.refresh();
+      await unavailable(target);
+
+      // Genuine error recovery with the same numeric value must notify.
+      const eventCount = events.length;
+
+      confirmed('paused');
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PAUSE);
+      assert.equal(target.statusCode, H.SUCCESS);
+      assert.equal(events.length, eventCount + 1);
+      assert.equal(events.at(-1), T.PAUSE);
+
+      await f.refresh();
+      await f.refresh();
+
+      assert.equal(events.length, eventCount + 1);
+      assert.equal(f.jobs.size, 0);
+
+      // Known empty state preserves the original STOP projection.
+      confirmed('empty');
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.STOP);
+
+      disconnect();
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.STOP);
+
+      // Explicit offline evidence immediately overrides transport grace.
+      connect(5);
+      report('offline', 5, true);
+      await f.refresh();
+
+      await unavailable(target);
+      assert.equal(await on.handleGetRequest(), false);
+
+      // Normal device startup is deliberately unchanged for the target.
+      report('connected', 5);
+      await f.refresh();
+
+      await unavailable(target);
+      assert.equal(await on.handleGetRequest(), false);
+
+      confirmed('playing');
+      await f.refresh();
+
+      assert.equal(await target.handleGetRequest(), T.PLAY);
+      assert.equal(await on.handleGetRequest(), true);
+
+      // An unrelated unknown state cannot inherit a transport hold.
+      report('connected', 5);
+      await f.refresh();
+
+      await unavailable(target);
+
+      confirmed('playing');
+      await f.refresh();
+
+      // Revocation must immediately clear all presentation authority.
+      disconnect();
+      await f.refresh();
+
+      const obsolete = [...f.jobs].map(job => job.fn);
+
+      f.inventory = { authority: 'none', devices: [] };
+      await f.refresh();
+
+      await unavailable(target);
+
+      for (const callback of obsolete) {
+        callback();
+      }
+
+      await f.refresh();
+      await unavailable(target);
+
+      // Only the deliberately rejected SET entered the synthetic
+      // coordinator boundary. No read or recovery dispatched a SET.
+      assert.equal(f.commands.length, 1);
+      assert.equal(f.jobs.size, 0);
+    } finally {
+      f?.manager.stop();
+    }
+  });
+
+  await t.test('verified offline rejection owns the shared guard through reader and callback reentrancy', async () => {
+    const f = await controls(() => {
+      throw new Error('Offline must not enter the coordinator');
+    });
+    const on = switchOn(f);
+    const T = C.TargetMediaState;
+
+    f.observation.state.topics['online-state'] = {
+      session: 1, retained: false,
+      value: { onlineState: 'offline' },
+    };
+    f.observation.freshness['online-state'] = 'observed';
+    f.observation.playback = 'unknown';
+    await f.refresh();
+
+    const originalRead = f.reader.getDevice;
+    let readNested, callbackNested, entered = false;
+
+    f.reader.getDevice = (...args) => {
+      if (!entered) {
+        entered = true;
+        readNested = rawWrite(f.target(), T.PLAY);
+      }
+      return originalRead(...args);
+    };
+
+    const result = await new Promise(resolve => {
+      on.emit('set', true, status => {
+        callbackNested = rawWrite(f.target(), T.PLAY);
+        resolve(status);
+      });
+    });
+
+    assert.equal(result, H.NOT_ALLOWED_IN_CURRENT_STATE);
+    assert.equal(await readNested, H.RESOURCE_BUSY);
+    assert.equal(await callbackNested, H.RESOURCE_BUSY);
+    assert.equal(f.commands.length, 0);
+    assert.equal(await on.handleGetRequest(), false);
+
+    // A subsequent rejection proves that the reservation was released.
+    assert.equal(await rawWrite(on, true), H.NOT_ALLOWED_IN_CURRENT_STATE);
+    assert.equal(f.commands.length, 0);
+  });
+
+  for (const surface of ['target', 'switch']) {
+    await t.test('GET enforces elapsed grace without waiting for timer delivery: ' + surface, async () => {
+      const f = await controls();
+      const characteristic = surface === 'target' ? f.target() : switchOn(f);
+      const expected = surface === 'target' ? C.TargetMediaState.PLAY : true;
+
+      f.observation.transport.status = 'disconnected';
+      f.observation.playback = 'unknown';
+
+      assert.equal(await characteristic.handleGetRequest(), expected);
+      const obsolete = [...f.jobs].map(job => job.fn);
+
+      f.time += 9999;
+      assert.equal(await characteristic.handleGetRequest(), expected);
+
+      f.time += 1;
+      await unavailable(characteristic);
+      await unavailable(characteristic);
+
+      for (const callback of obsolete) {
+        callback();
+      }
+
+      await drain();
+      await unavailable(characteristic);
+      assert.equal(f.commands.length, 0);
+
+      f.manager.stop();
+      assert.equal(f.jobs.size, 0);
+    });
+
+    await t.test('scheduler installation reentered by shutdown cannot retain obsolete feedback: ' + surface, async () => {
+      const f = await controls();
+      const characteristic = surface === 'target' ? f.target() : switchOn(f);
+      const schedule = f.timing.schedule;
+      let installations = 0;
+
+      f.timing.schedule = (fn, ms) => {
+        installations++;
+        const cancel = schedule(fn, ms);
+        f.manager.stop();
+        return cancel;
+      };
+
+      f.observation.transport.status = 'disconnected';
+      f.observation.playback = 'unknown';
+
+      await unavailable(characteristic);
+      await drain();
+      await unavailable(characteristic);
+
+      assert.equal(installations, 1);
+      assert.equal(f.jobs.size, 0);
+      assert.equal(f.commands.length, 0);
+    });
+
+    await t.test('cancellation reentered by authority revocation cannot install fresh feedback: ' + surface, async () => {
+      const f = await controls();
+      const characteristic = surface === 'target' ? f.target() : switchOn(f);
+      const expected = surface === 'target' ? C.TargetMediaState.PLAY : true;
+      const schedule = f.timing.schedule;
+      let cancellations = 0;
+
+      f.timing.schedule = (fn, ms) => {
+        const cancel = schedule(fn, ms);
+        return () => {
+          cancel();
+          cancellations++;
+          f.inventory = { authority: 'none', devices: [] };
+          f.manager.refresh();
+        };
+      };
+
+      f.observation.transport.status = 'disconnected';
+      f.observation.playback = 'unknown';
+
+      assert.equal(await characteristic.handleGetRequest(), expected);
+
+      f.observation.transport.status = 'connected';
+      f.observation.playback = 'playing';
+
+      await unavailable(characteristic);
+      await drain();
+      await unavailable(characteristic);
+
+      assert.equal(cancellations, 1);
+      assert.equal(f.jobs.size, 0);
+      assert.equal(f.commands.length, 0);
+    });
+  }
+
+  for (const state of ['playing', 'paused', 'empty']) {
+    await t.test('initial target recovery notification occurs once: ' + state, async () => {
+      const events = [];
+      const f = await controls(undefined, {
+        publish(host) {
+          host.observation.playback = state;
+          const target = host.accessory().getService(S.SmartSpeaker)
+            .getCharacteristic(C.TargetMediaState);
+          target.on('change', change => {
+            if (change.reason === 'event') {
+              events.push(change.newValue);
+            }
+          });
+        },
+      });
+
+      const T = C.TargetMediaState;
+      const expected = state === 'playing' ? T.PLAY : state === 'paused' ? T.PAUSE : T.STOP;
+
+      assert.deepEqual(events, [expected]);
+      assert.equal(await f.target().handleGetRequest(), expected);
+
+      await f.refresh();
+      await f.refresh();
+
+      assert.deepEqual(events, [expected]);
+      assert.equal(f.commands.length, 0);
+    });
+
+    await t.test('target GET-only error history survives successful GET before refresh: ' + state, async () => {
+      const f = await controls();
+      const target = f.target();
+      const T = C.TargetMediaState;
+      const expected = state === 'playing' ? T.PLAY : state === 'paused' ? T.PAUSE : T.STOP;
+
+      f.observation.playback = state;
+      await f.refresh();
+
+      const events = [];
+      target.on('change', change => {
+        if (change.reason === 'event') {
+          events.push(change.newValue);
+        }
+      });
+
+      f.observation.playback = 'unknown';
+      await unavailable(target);
+
+      f.observation.playback = state;
+      assert.equal(await target.handleGetRequest(), expected);
+      assert.equal(target.statusCode, H.SUCCESS);
+      assert.deepEqual(events, []);
+
+      await f.refresh();
+      assert.deepEqual(events, [expected]);
+
+      await f.refresh();
+      assert.deepEqual(events, [expected]);
+      assert.equal(f.commands.length, 0);
+    });
+  }
+
+  await t.test('cold disconnected control startup never invents playback feedback', async () => {
+    const f = await controls(undefined, {
+      publish(host) {
+        host.observation.transport.status = 'disconnected';
+        host.observation.playback = 'unknown';
+      },
+    });
+
+    await unavailable(f.target());
+    await unavailable(switchOn(f));
+
+    await f.elapse(10000);
+
+    await unavailable(f.target());
+    await unavailable(switchOn(f));
+    assert.equal(f.commands.length, 0);
+    assert.equal(f.jobs.size, 0);
+  });
+
+  await t.test('offline shortcut cannot bypass current pending ownership', async () => {
+    const pending = defer();
+    const f = await controls(() => pending.promise);
+    const on = switchOn(f);
+    const T = C.TargetMediaState;
+
+    const command = assert.rejects(
+      f.target().handleSetRequest(T.PAUSE),
+      e => e === H.SERVICE_COMMUNICATION_FAILURE,
+    );
+
+    f.observation.state.topics['online-state'] = {
+      session: 1, retained: true,
+      value: { onlineState: 'offline' },
+    };
+    f.observation.freshness['online-state'] = 'retained';
+    f.observation.playback = 'unknown';
+    await f.refresh();
+
+    assert.equal(await on.handleGetRequest(), false);
+    assert.equal(await rawWrite(on, true), H.RESOURCE_BUSY);
+
+    pending.resolve({
+      ok: false, reason: 'interrupted', delivery: 'uncertain',
+    });
+    await command;
+
+    assert.equal(await rawWrite(on, true), H.NOT_ALLOWED_IN_CURRENT_STATE);
+    assert.equal(f.commands.length, 1);
+    assert.equal(await on.handleGetRequest(), false);
+  });
+
+  for (const mode of ['unknown', 'offline', 'revoked', 'missing', 'last-known', 'identity']) {
     await t.test('unusable authority never becomes Off or a recovery event: ' + mode, async () => {
       const f = await controls(), on = switchOn(f), sink = notificationSink(f.accessory());
       f.observation.playback = 'empty';
-      if (['unknown', 'inactive'].includes(mode)) {
+      if (mode === 'unknown') {
         f.observation.playback = mode;
       } else if (mode === 'offline') {
+        // Missing freshness/provenance must not establish verified offline.
         f.observation.state.topics['online-state'].value.onlineState = 'offline';
-      } else if (mode === 'disconnected') {
-        f.observation.transport.status = 'disconnected';
-      } else if (mode === 'session') {
-        f.observation.transport.session = 2;
       } else if (mode === 'revoked') {
         f.inventory = { authority: 'none', devices: [] };
       } else if (mode === 'missing') {

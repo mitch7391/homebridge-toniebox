@@ -20,6 +20,33 @@ export interface PresentationTiming {
 // https://developer.apple.com/documentation/homekit/hmcharacteristicvaluecurrentmediastate
 const APPLE_MEDIA_UNKNOWN = 3;
 const OFFLINE_GRACE_MS = 10000;
+const CONTROL_TRANSPORT_GRACE_MS = 10000;
+const SWITCH_WAKE_GRACE_MS = 5000;
+
+type ControlPhase = 'stable' | 'offline' | 'wake' | 'transport';
+
+interface PresentationMemory<T> {
+  readonly target: PlaybackTarget;
+  readonly session: number;
+  readonly value: T;
+  phase: ControlPhase;
+  deadline?: number;
+  last?: number;
+  token?: object;
+  cancel?: () => void;
+}
+
+interface PresentationSlot<T> {
+  memory?: PresentationMemory<T>;
+  reading?: boolean;
+}
+
+interface ControlObservation {
+  readonly target: PlaybackTarget;
+  readonly observation: NonNullable<ReturnType<ProductionReader['getDevice']>>;
+  readonly epoch: object;
+  readonly generation: number;
+}
 interface Outage { readonly start: number; last: number; expired: boolean; cancel?: () => void }
 export interface ProductionPresentation { refresh(): void; stop(): void }
 // External accessories cannot be publicly unpublished. Bound the process-lifetime registry too.
@@ -31,6 +58,11 @@ interface Entry {
   current?: Characteristic;
   target?: Characteristic;
   playbackSwitch?: Characteristic;
+  readonly switchPresentation: PresentationSlot<boolean>;
+  readonly targetPresentation: PresentationSlot<number>;
+  controlGeneration: number;
+  controlFaulting?: boolean;
+  targetRecoveryPending?: boolean;
   switchRecoveryPending?: boolean; // Notification history only; GET/SET can independently clear HAP status.
   pending?: PendingWrite;
   failed: boolean;
@@ -52,7 +84,7 @@ export function productionAccessoryUuid(api: Pick<API, 'hap'>, account: string, 
 
 /** Observed HAP projection with an explicit, default-disabled coordinator command adapter.
  * No backend state ownership or storage. Only a bounded last-confirmed presentation.
- * One cancellable presentation grace deadline per accessory.
+ * Independent, bounded presentation deadlines; never command authority.
  * Homebridge owns pairing/server lifetime. A dispatched publication is never retried in-process:
  * its void API cannot distinguish failure before side effects from failure after publication. */
 export class ProductionAccessories implements ProductionPresentation {
@@ -180,7 +212,7 @@ export class ProductionAccessories implements ProductionPresentation {
       this.#finishWrite(entry, entry.pending, this.#api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
   }
-  #write(entry: Entry, value: unknown, callback: (status: number | null) => void): void {
+  #write(entry: Entry, value: unknown, callback: (status: number | null) => void, fromSwitch = false): void {
     const { HAPStatus: H } = this.#api.hap;
     const C = this.#api.hap.Characteristic.TargetMediaState;
     if (!this.#commands) {
@@ -209,6 +241,20 @@ export class ProductionAccessories implements ProductionPresentation {
       if (!this.#ownsWrite(entry, pending) || pending.settled) {
         this.#finishWrite(entry, pending, H.SERVICE_COMMUNICATION_FAILURE); return;
       }
+      if (fromSwitch) {
+        // Reserve before reading offline evidence. A nested write must
+        // encounter the same busy guard used by the ordinary command path.
+        const snapshot = this.#controlObservation(entry);
+        const offline = this.#verifiedOffline(snapshot.observation);
+        this.#assertControl(entry, snapshot);
+        if (!this.#sameTarget(snapshot.target, pending.target)
+          || entry.pending !== pending || pending.settled) {
+          this.#finishWrite(entry, pending, H.SERVICE_COMMUNICATION_FAILURE); return;
+        }
+        if (offline) {
+          this.#finishWrite(entry, pending, H.NOT_ALLOWED_IN_CURRENT_STATE); return;
+        }
+      }
       const result = request.call(reader, { ...target }, value === C.PLAY ? 'play' : 'pause', { signal: pending.controller.signal });
       void Promise.resolve(result).then(outcome => {
         let status: number | null = H.SERVICE_COMMUNICATION_FAILURE;
@@ -229,44 +275,332 @@ export class ProductionAccessories implements ProductionPresentation {
       this.#finishWrite(entry, pending, H.SERVICE_COMMUNICATION_FAILURE);
     }
   }
-  #targetMedia(entry: Entry): number {
+  #sameTarget(a: PlaybackTarget, b: PlaybackTarget): boolean {
+    return a.accountUuid === b.accountUuid
+      && a.routeId === b.routeId
+      && a.macAddress === b.macAddress;
+  }
+
+  #assertControl(entry: Entry, snapshot: ControlObservation): void {
+    const still = this.#commandTarget(entry);
+    if (this.#stopped || entry.failed || entry.controlFaulting
+      || snapshot.epoch !== this.#epoch
+      || snapshot.generation !== entry.controlGeneration
+      || !still || !this.#sameTarget(snapshot.target, still)) {
+      throw this.#unavailable();
+    }
+  }
+
+  #controlObservation(entry: Entry): ControlObservation {
     const epoch = this.#epoch;
+    const generation = entry.controlGeneration;
     const target = this.#commandTarget(entry);
     const observation = target && this.#reader?.getDevice(target.routeId, 'production');
-    const still = this.#commandTarget(entry);
-    if (epoch !== this.#epoch || !target || !still || target.accountUuid !== still.accountUuid || target.routeId !== still.routeId
-      || target.macAddress !== still.macAddress || this.#stopped || entry.failed
-      || observation?.state.identity.id !== target.routeId || observation.state.identity.macAddress !== target.macAddress
-      || observation.transport.status !== 'connected') {
+
+    if (!target || !observation
+      || observation.state.identity.id !== target.routeId
+      || observation.state.identity.macAddress !== target.macAddress) {
       throw this.#unavailable();
     }
-    const online = observation.state.topics?.['online-state'];
-    if (online?.session !== observation.transport.session || online?.value.onlineState !== 'connected') {
-      throw this.#unavailable();
-    }
-    const C = this.#api.hap.Characteristic.TargetMediaState;
-    if (observation.playback === 'playing') {
-      return C.PLAY;
-    }
-    if (observation.playback === 'paused') {
-      return C.PAUSE;
-    }
-    if (observation.playback === 'empty') {
-      return C.STOP;
-    }
-    throw this.#unavailable();
+
+    const snapshot = { target, observation, epoch, generation };
+    this.#assertControl(entry, snapshot);
+    return snapshot;
   }
+
+  #verifiedOffline(observation: ControlObservation['observation']): boolean {
+    const online = observation.state.topics?.['online-state'];
+    const freshness = observation.freshness['online-state'];
+
+    return observation.transport.status === 'connected'
+      && online?.session === observation.transport.session
+      && ['offline', 'disconnected'].includes(online.value.onlineState)
+      && ((online.retained === false && freshness === 'observed')
+        || (online.retained === true && freshness === 'retained'));
+  }
+
+  #clearControl<T>(slot: PresentationSlot<T>): void {
+    const old = slot.memory;
+    slot.memory = undefined;
+
+    // Block reentrant reads from recreating this slot during cancellation.
+    const reading = slot.reading;
+    slot.reading = true;
+    try {
+      old?.cancel?.();
+    } catch {
+      // An obsolete timer cannot restore presentation authority.
+    } finally {
+      slot.reading = reading;
+    }
+  }
+
+  #readControl<T>(
+    entry: Entry,
+    slot: PresentationSlot<T>,
+    project: (snapshot: ControlObservation) => T,
+  ): T {
+    if (slot.reading || entry.controlFaulting) {
+      throw this.#unavailable();
+    }
+
+    slot.reading = true;
+    try {
+      const snapshot = this.#controlObservation(entry);
+
+      if (slot.memory && !this.#sameTarget(slot.memory.target, snapshot.target)) {
+        this.#clearControl(slot);
+        this.#assertControl(entry, snapshot);
+      }
+
+      const value = project(snapshot);
+
+      // Timing, cancellation and inventory callbacks may be reentrant.
+      // Never return an obsolete presentation after authority changes.
+      this.#assertControl(entry, snapshot);
+      return value;
+    } catch {
+      this.#clearControl(slot);
+      throw this.#unavailable();
+    } finally {
+      slot.reading = false;
+    }
+  }
+
+  #rememberControl<T>(
+    entry: Entry,
+    slot: PresentationSlot<T>,
+    snapshot: ControlObservation,
+    value: T,
+    phase: 'stable' | 'offline',
+  ): T {
+    this.#clearControl(slot);
+    this.#assertControl(entry, snapshot);
+
+    slot.memory = {
+      target: { ...snapshot.target },
+      session: snapshot.observation.transport.session,
+      value,
+      phase,
+    };
+
+    return value;
+  }
+
+  #holdControl<T>(
+    entry: Entry,
+    slot: PresentationSlot<T>,
+    snapshot: ControlObservation,
+    memory: PresentationMemory<T>,
+    phase: 'wake' | 'transport',
+    duration: number,
+  ): T {
+    const now = (this.#timing.now ?? (() => performance.now()))();
+    this.#assertControl(entry, snapshot);
+
+    if (slot.memory !== memory || !Number.isFinite(now) || now < 0
+      || (memory.last !== undefined && now < memory.last)) {
+      throw this.#unavailable();
+    }
+
+    // Existing deadlines cannot be extended by reads, repeated
+    // interruptions, session replacement or a change of grace phase.
+    memory.deadline ??= now + duration;
+    memory.last = now;
+    memory.phase = phase;
+
+    if (!Number.isFinite(memory.deadline) || now >= memory.deadline) {
+      throw this.#unavailable();
+    }
+
+    if (!memory.cancel) {
+      const token = {};
+      memory.token = token;
+
+      let installing = true;
+      let synchronous = false;
+
+      const cancel = (this.#timing.schedule ?? ((fn, ms) => {
+        const timer = setTimeout(fn, ms);
+        timer.unref();
+        return () => clearTimeout(timer);
+      }))(() => {
+        if (this.#stopped || slot.memory !== memory || memory.token !== token) {
+          return;
+        }
+        if (installing) {
+          synchronous = true;
+          return;
+        }
+
+        memory.token = undefined;
+        memory.cancel = undefined;
+
+        // A refresh checks the original deadline and may rearm only
+        // its remaining interval. This never polls or sends a command.
+        this.refresh();
+      }, Math.max(1, Math.ceil(memory.deadline - now)));
+
+      installing = false;
+
+      if (typeof cancel !== 'function') {
+        throw this.#unavailable();
+      }
+
+      try {
+        this.#assertControl(entry, snapshot);
+
+        if (synchronous || slot.memory !== memory || memory.token !== token) {
+          throw this.#unavailable();
+        }
+
+        memory.cancel = cancel;
+      } catch {
+        // Revoke the new timer even if installation reentered shutdown.
+        if (memory.token === token) {
+          memory.token = undefined;
+        }
+        try {
+          cancel();
+        } catch {
+          // Token and slot identity make obsolete callbacks inert.
+        }
+        throw this.#unavailable();
+      }
+    }
+
+    return memory.value;
+  }
+
+  #targetMedia(entry: Entry): number {
+    const slot = entry.targetPresentation;
+    const C = this.#api.hap.Characteristic.TargetMediaState;
+
+    try {
+      return this.#readControl(entry, slot, snapshot => {
+        const { observation } = snapshot;
+        const session = observation.transport.session;
+        const online = observation.state.topics?.['online-state'];
+        const previous = slot.memory;
+
+        const hold = (memory: PresentationMemory<number>) =>
+          this.#holdControl(entry, slot, snapshot, memory, 'transport', CONTROL_TRANSPORT_GRACE_MS);
+
+        if (observation.transport.status === 'disconnected') {
+          if (previous) {
+            return hold(previous);
+          }
+          throw this.#unavailable();
+        }
+
+        if (observation.transport.status !== 'connected') {
+          throw this.#unavailable();
+        }
+
+        const recovering = previous
+          && (previous.phase === 'transport' || previous.session !== session);
+
+        if (!online || online.session !== session) {
+          if (recovering && observation.playback === 'unknown') {
+            return hold(previous);
+          }
+          throw this.#unavailable();
+        }
+
+        // Known physical offline, inactive and same-session unknown
+        // are not valid TargetMediaState values.
+        if (online.value.onlineState !== 'connected') {
+          throw this.#unavailable();
+        }
+
+        let value: number;
+        if (observation.playback === 'playing') {
+          value = C.PLAY;
+        } else if (observation.playback === 'paused') {
+          value = C.PAUSE;
+        } else if (observation.playback === 'empty') {
+          value = C.STOP;
+        } else if (recovering && observation.playback === 'unknown') {
+          return hold(previous);
+        } else {
+          throw this.#unavailable();
+        }
+
+        return this.#rememberControl(entry, slot, snapshot, value, 'stable');
+      });
+    } catch {
+      entry.targetRecoveryPending = true;
+      throw this.#unavailable();
+    }
+  }
+
   #switchValue(entry: Entry): boolean {
-    const value = this.#targetMedia(entry), C = this.#api.hap.Characteristic.TargetMediaState;
-    if (value === C.PLAY) {
-      return true;
-    }
-    // Off means confirmed playback is not active, including empty (STOP), never unknown.
-    // Read feedback does not grant permission: writes still use coordinator admission.
-    if (value === C.PAUSE || value === C.STOP) {
-      return false;
-    }
-    throw this.#unavailable();
+    const slot = entry.switchPresentation;
+
+    return this.#readControl(entry, slot, snapshot => {
+      const { observation } = snapshot;
+      const session = observation.transport.session;
+      const online = observation.state.topics?.['online-state'];
+      const previous = slot.memory;
+
+      const transportHold = (memory: PresentationMemory<boolean>) =>
+        this.#holdControl(entry, slot, snapshot, memory, 'transport', CONTROL_TRANSPORT_GRACE_MS);
+
+      if (observation.transport.status === 'disconnected') {
+        if (previous) {
+          return transportHold(previous);
+        }
+        throw this.#unavailable();
+      }
+
+      if (observation.transport.status !== 'connected') {
+        throw this.#unavailable();
+      }
+
+      // Current-session offline evidence presents Off, not permission
+      // to issue a playback command.
+      if (this.#verifiedOffline(observation)) {
+        return this.#rememberControl(entry, slot, snapshot, false, 'offline');
+      }
+
+      const recovering = previous
+        && (previous.phase === 'transport' || previous.session !== session);
+
+      if (!online || online.session !== session) {
+        if (recovering && observation.playback === 'unknown') {
+          return transportHold(previous);
+        }
+        throw this.#unavailable();
+      }
+
+      if (online.value.onlineState !== 'connected') {
+        throw this.#unavailable();
+      }
+
+      if (observation.playback === 'playing') {
+        return this.#rememberControl(entry, slot, snapshot, true, 'stable');
+      }
+
+      if (['paused', 'empty', 'inactive'].includes(observation.playback)) {
+        return this.#rememberControl(entry, slot, snapshot, false, 'stable');
+      }
+
+      if (observation.playback !== 'unknown' || !previous) {
+        throw this.#unavailable();
+      }
+
+      if (recovering) {
+        return transportHold(previous);
+      }
+
+      if (previous.phase === 'offline' || previous.phase === 'wake') {
+        return this.#holdControl(
+          entry, slot, snapshot, previous, 'wake', SWITCH_WAKE_GRACE_MS,
+        );
+      }
+
+      throw this.#unavailable();
+    });
   }
   #unavailable(): Error {
     return new this.#api.hap.HapStatusError(this.#api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
@@ -406,6 +740,9 @@ export class ProductionAccessories implements ProductionPresentation {
     });
     current.updateValue(this.#unavailable());
     const target = speaker.getCharacteristic(C.TargetMediaState); entry.target = target;
+    if (this.#commands) {
+      entry.targetRecoveryPending = true;
+    }
     target.on('get', callback => {
       let value: number;
       try {
@@ -448,7 +785,7 @@ export class ProductionAccessories implements ProductionPresentation {
         if (typeof value !== 'boolean') {
           done(HAPStatus.INVALID_VALUE_IN_REQUEST); return;
         }
-        this.#write(entry, value ? C.TargetMediaState.PLAY : C.TargetMediaState.PAUSE, done);
+        this.#write(entry, value ? C.TargetMediaState.PLAY : C.TargetMediaState.PAUSE, done, true);
       });
     }
     const name = speaker.getCharacteristic(C.ConfiguredName);
@@ -496,7 +833,15 @@ export class ProductionAccessories implements ProductionPresentation {
         } catch {
           target = this.#unavailable();
         }
-        if (target instanceof Error || entry.target.value !== target || entry.target.statusCode !== 0) {
+        if (target instanceof Error) {
+          entry.targetRecoveryPending = true;
+          entry.target.updateValue(target);
+        } else if (entry.targetRecoveryPending || entry.target.statusCode !== 0) {
+          // Consume before notification. A reentrant fault can rearm
+          // the recovery requirement without being overwritten here.
+          entry.targetRecoveryPending = false;
+          entry.target.sendEventNotification(target);
+        } else if (entry.target.value !== target) {
           entry.target.updateValue(target);
         }
       }
@@ -526,7 +871,17 @@ export class ProductionAccessories implements ProductionPresentation {
   }
   #fault(entry: Entry): void {
     this.#cancelWrite(entry);
+    entry.controlGeneration++;
+    const faulting = entry.controlFaulting;
+    entry.controlFaulting = true;
+    try {
+      this.#clearControl(entry.targetPresentation);
+      this.#clearControl(entry.switchPresentation);
+    } finally {
+      entry.controlFaulting = faulting;
+    }
     this.#clearOutage(entry); entry.confirmed = undefined; entry.session = undefined;
+    entry.targetRecoveryPending = true;
     entry.switchRecoveryPending = true;
     try {
       entry.current?.updateValue(this.#unavailable());
@@ -576,7 +931,10 @@ export class ProductionAccessories implements ProductionPresentation {
               if (this.#stopped || this.#epoch !== epoch) {
                 break;
               }
-              const entry: Entry = { uuid, failed: false };
+              const entry: Entry = {
+                uuid, failed: false, controlGeneration: 0,
+                switchPresentation: {}, targetPresentation: {},
+              };
               this.#entries.set(uuid, entry); // Reserve identity before any reentrant host callback.
               try {
                 this.#build(entry);
