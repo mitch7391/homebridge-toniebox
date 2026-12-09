@@ -17,7 +17,7 @@
 > [!IMPORTANT]
 > **This plugin is currently under development and is not ready for installation.**
 >
-> The Homebridge backend has been implemented and successfully tested against Tonies Cloud in a controlled Raspberry Pi commissioning environment. The first external read-only HomeKit SmartSpeaker has also been physically commissioned, bringing playback state into Apple Home. Further controls, broader functionality and long-term reliability testing remain under development. You're welcome to follow along as the project progresses!
+> The Homebridge backend, external HomeKit SmartSpeaker and guarded playback controls have now been implemented and successfully commissioned against a real Toniebox 2 in a controlled Raspberry Pi environment. Playback commands remain disabled by default while broader functionality, configuration and long-term reliability testing continue. You're welcome to follow along as the project progresses!
 
 **Homebridge Toniebox** is an independent project aiming to bring the Toniebox into the smart home through Homebridge.
 
@@ -27,20 +27,24 @@ From managing playback and volume to checking battery levels or setting a sleep 
 
 I've started this project after experimenting with my own Toniebox 2 and discovering just how much functionality is available behind the scenes.
 
-Rather than rushing something out that only works half the time, I'm building the plugin in stages, building on the backend and first read-only HomeKit accessory before introducing device controls.
+Rather than rushing something out that only works half the time, I'm building the plugin in stages, progressing from a reliable backend and read-only HomeKit presentation to carefully guarded device controls.
 
 ## What Can It Do?
 
-The Homebridge plugin currently provides:
+The Homebridge plugin currently implements:
 
 - Authorised production Toniebox discovery and backend integration.
 - MQTT device-state observation without continuous REST polling.
-- An external read-only HomeKit SmartSpeaker reporting Playing, Paused and Stopped.
+- An external HomeKit SmartSpeaker reporting Playing, Paused and Stopped, with UNKNOWN/unavailable presentation when appropriate.
 - Playback recovery using usable current-session MQTT evidence, including retained snapshots, across ordinary connection replacement and isolated Homebridge restarts.
+- Guarded native SmartSpeaker Play/Pause scene actions and a grouped Playback Switch for direct playback control when explicitly enabled.
+- Observation-driven playback feedback, bounded physical-state confirmation and availability recovery.
 
-Writable playback commands, a dedicated Playback Switch, native playback scene actions, volume control, battery and charging presentation, headphone status, sleep timer controls and other device settings are not yet available as production HomeKit controls or telemetry.
+Increment 8B.3 has completed guarded playback publishing, authorised command coordination and writable HomeKit playback integration. These controls have been physically commissioned using an isolated Homebridge instance and a trusted internal opt-in.
 
-Increment 8B.3A established guarded MQTT playback-command publishing. Increment 8B.3B now connects this transport to authorised lifecycle and account coordination, including bounded physical-state confirmation. Publishing remains disabled by default, and no writable HomeKit controls are exposed.
+Playback commands remain disabled by default. Normal Homebridge construction retains read-only SmartSpeaker behaviour, and general installation is not yet available.
+
+Volume control, battery and charging presentation, headphone status, sleep timer controls, additional device settings and configurable independent Playback Switch presentation remain under development.
 
 Separately, initial research with Toniebox 2 demonstrated these proof-of-concept capabilities:
 
@@ -52,7 +56,7 @@ Separately, initial research with Toniebox 2 demonstrated these proof-of-concept
 - **Sleep timer:** View, set and cancel the bedtime timer.
 - **Device settings:** Access supported Toniebox configuration options.
 
-These features have been demonstrated through a separate proof of concept, not through the Homebridge plugin itself.
+These capabilities were initially demonstrated through a separate proof of concept. Play/Pause functionality has subsequently been integrated into the Homebridge plugin, while the remaining capabilities are still under development.
 
 Which capabilities ultimately appear in Apple Home will depend on the accessory design and what HomeKit can sensibly support.
 
@@ -304,7 +308,7 @@ A separate Lightbulb-based volume slider remains a possible future enhancement, 
 
 The isolated presentation fixture passed **122 automated offline tests**. Findings from the nine scenarios and their limitations are documented in the [HomeKit Presentation Research](experiments/homekit-presentation/FINDINGS.md), separately from the synthetic [fixture and test procedures](experiments/homekit-presentation/README.md).
 
-This completes the presentation research stage, not production HomeKit integration. Increment 8B.1 subsequently established the backend-to-HomeKit contract, and Increment 8B.2 introduced the first read-only production accessory. The controls and additional services explored here remain planned functionality.
+This completes the presentation research stage, not production HomeKit integration. Increment 8B.1 subsequently established the backend-to-HomeKit contract, Increment 8B.2 introduced the first read-only production accessory, and Increment 8B.3C completed guarded playback-control integration. Other controls and additional services explored here remain planned functionality.
 
 ### ✅ Increment 8B.1 - Production HomeKit Integration Contract (Complete)
 
@@ -370,7 +374,108 @@ A single five-second overall deadline covers publishing and physical-state confi
 
 Changes are limited to lifecycle and coordinator implementation, their interfaces and regression tests. The MQTT transport, HomeKit presentation, configuration and dependencies remain unchanged. No physical playback commands were commissioned. Broker-side delayed delivery and MQTT v5 message expiry remain open considerations before live command testing.
 
-Increment 8B.3C will introduce writable HomeKit playback actions and a dedicated Playback Switch using this authorised command path.
+Increment 8B.3C subsequently introduced writable HomeKit playback actions and a dedicated Playback Switch using this authorised command path, followed by physical commissioning.
+
+### ✅ Increment 8B.3C - Writable SmartSpeaker Playback Actions and Playback Switch (Complete)
+
+The final stage of guarded playback-control integration is now implemented and physically commissioned.
+
+The external SmartSpeaker supports native HomeKit Play and Pause actions through TargetMediaState. A grouped Playback Switch provides practical direct Play/Pause control in Apple Home. Both control surfaces share the existing authorised command coordinator and per-device pending-operation ownership.
+
+Successful command completion requires authoritative physical-state confirmation or an already-satisfied coordinator result. Commands remain protected against conflicting requests, stale observations, authority loss and shutdown, without introducing command queuing, automatic retries, replay or optimistic physical-state reporting.
+
+#### Commissioning findings and corrections
+
+Physical commissioning identified several differences between backend playback state, command acknowledgement handling and presentation in Apple Home.
+
+**Empty playback and recovery notifications**
+
+Confirmed empty playback now presents the Playback Switch as Off without granting command authority. Explicit recovery notifications restore HomeKit feedback following unavailable states, including recovery to the same characteristic value.
+
+**MQTT acknowledgement handling**
+
+An MQTT acknowledgement correction accepts PUBACK reason code `0x10` (No matching subscribers) as successful broker acknowledgement rather than a publication failure. Fresh physical-state confirmation remains necessary.
+
+This resolved the momentary Playback Switch feedback reversal observed during successful physical commands. Broker acknowledgement alone is never treated as proof that the Toniebox executed the requested action.
+
+**Availability and recovery**
+
+Verified physical offline state now presents the Playback Switch as Off, while commands remain unavailable.
+
+Independent, bounded presentation memory provides a five-second Switch wake grace and a ten-second transport recovery grace for the writable control surfaces. Repeated reads, session replacement and repeated interruptions cannot extend an existing grace deadline.
+
+Cold-start uncertainty and revoked authority remain unavailable rather than fabricating confirmed state. The existing CurrentMediaState projection is preserved, and TargetMediaState recovery notifications explicitly restore characteristic feedback following unavailable states.
+
+The presentation grace periods do not grant command authority or determine how quickly Tonies Cloud reports a physical device state change.
+
+**Empty playback command rejection**
+
+Playback requests without a Tonie present were physically validated as safely rejected, preserving the existing coordinator admission requirements.
+
+#### Validation
+
+The final production implementation, qualified at commit `88663f8`, passed:
+
+- **1,533 automated offline tests**, with no failures, cancellations, skips or TODOs.
+- TypeScript compilation, typechecking and ESLint with zero warnings.
+- Independent implementation review.
+- [GitHub Actions validation](https://github.com/mitch7391/homebridge-toniebox/actions/runs/48061007177) across Node.js 22.x, 24.x and both minimum supported runtimes.
+- Exact verification of all 78 compiled production artifacts against the qualified candidate.
+
+#### Physical commissioning
+
+Final production commissioning on 9 December 2026 used an isolated Raspberry Pi Homebridge instance with Node.js 24.22.2 and Homebridge 2.4.0.
+
+The maintainer successfully verified:
+
+- Grouped SmartSpeaker and Playback Switch publication and pairing.
+- Local SmartSpeaker and Playback Switch commands.
+- Bidirectional playback control and feedback synchronisation.
+- Physical playback feedback and Tonie removal.
+- Rejection of empty playback commands.
+- Physical offline feedback and wake recovery.
+- Remote Playback Switch operation.
+- Graceful Homebridge restart, backend reconnection and recovery using the existing Apple Home pairing.
+
+Native SmartSpeaker Play and Pause scenes were also physically validated during earlier commissioning. Additional instrumented scene validation and exhaustive physical timeout scenarios were not repeated, with acceptance based on the existing physical evidence and automated regression coverage. Not every originally proposed Siri or automation-preservation scenario was separately verified.
+
+Production Homebridge remained unaffected throughout commissioning. The compiled production implementation remained unchanged, with command activation supplied through a separate trusted registration adapter.
+
+#### Known limitations and deferred work
+
+**Remote SmartSpeaker feedback**
+
+Remote SmartSpeaker feedback can display incorrectly after reopening Apple Home remotely, including showing Not Playing while the Toniebox is physically playing.
+
+This behaviour was independently reproduced outside the Toniebox plugin, including standalone HAP-NodeJS implementations, and is reported in [HAP-NodeJS issue #1183](https://github.com/homebridge/hap-nodejs/issues/1183). The precise cause has not been established.
+
+Remote Playback Switch operation was successfully commissioned and provides an alternative control surface.
+
+**Physical offline reporting latency**
+
+Physical offline reporting latency varied between approximately four seconds, 15-20 seconds and an initial delay of several minutes. Autonomous recovery was confirmed, but the precise source of the delay remains unverified.
+
+No corresponding backend or presentation warnings were recorded. Production logs do not record individual device-state transitions, so the absence of warnings does not establish where the delay occurred.
+
+**Accessory topology**
+
+Grouped and independent Playback Switch topologies were investigated during commissioning. The remote SmartSpeaker feedback issue occurred with both arrangements.
+
+The original grouped production topology is retained, with configurable independent Switch presentation deferred to a subsequent increment.
+
+**MQTT diagnostic logging**
+
+The MQTT debug-logging privacy limitation remains tracked in [mqtt-packet issue #165](https://github.com/mqttjs/mqtt-packet/issues/165). Avoid enabling low-level MQTT packet tracing and review diagnostic logs before sharing them.
+
+#### Completion and production boundaries
+
+Playback commands remain disabled by default in normal Homebridge construction. Both the coordinator and HomeKit presentation require explicit trusted construction opt-in.
+
+No user-facing command enablement option or general installation release is introduced by this increment.
+
+[PR #22](https://github.com/mitch7391/homebridge-toniebox/pull/22) records the detailed implementation, commissioning investigations, qualification evidence and final acceptance.
+
+This completes Increment 8B.3. Broader HomeKit functionality, configuration and long-term reliability qualification remain outstanding.
 
 ## Roadmap
 
@@ -398,14 +503,18 @@ Here's the current plan for development:
 - [ ] **Increment 8B:** Production HomeKit architecture discovery and accessory integration
   - [x] **8B.1:** Production device inventory and change notifications
   - [x] **8B.2:** External SmartSpeaker lifecycle and read-only presentation
-  - [ ] **8B.3:** Authorised playback control and HomeKit integration
+  - [x] **8B.3:** Authorised playback control and HomeKit integration
     - [x] **8B.3A:** Guarded MQTT playback publishing transport
     - [x] **8B.3B:** Authorised command coordination and physical-state confirmation
     - [x] **8B.3B follow-up:** MQTT v5 playback message expiry safeguard
-    - [ ] **8B.3C:** Writable SmartSpeaker playback actions and Playback Switch
+    - [x] **8B.3C:** Writable SmartSpeaker playback actions and Playback Switch
 - [ ] **Future:** Beta testing and refinement
 
-Increment 8B remains incomplete. Guarded playback publishing and authorised command coordination with physical-state confirmation are implemented, but remain disabled in normal Homebridge construction and are not exposed as writable HomeKit controls. Remaining work includes writable HomeKit playback actions, a dedicated Playback Switch, battery telemetry, volume functionality, investigation of startup playback-state reporting latency, plugin settings and configuration UI improvements. The roadmap is subject to change as development progresses.
+Increment 8B remains incomplete. Guarded native SmartSpeaker playback actions and the Playback Switch are implemented and physically commissioned, completing Increment 8B.3. Playback commands remain disabled by default in normal Homebridge construction.
+
+Remaining work includes battery telemetry, volume functionality, configurable Playback Switch presentation, investigation of variable playback-state reporting latency, plugin settings and configuration UI improvements.
+
+Broader functionality and long-term reliability testing remain necessary before beta release. The roadmap is subject to change as development progresses.
 
 ## How Will It Work?
 
@@ -413,7 +522,7 @@ One of the most exciting discoveries during the initial research was that Tonieb
 
 That gives us the opportunity to build something much more responsive and efficient.
 
-The broader planned integration combines the following. Although guarded MQTT playback publishing and authorised command coordination now exist, they remain disabled by default and are not connected to operational HomeKit controls. Settings writes are also not yet implemented:
+The broader planned integration combines the following. Guarded MQTT playback publishing and authorised command coordination are now connected to HomeKit playback controls through a trusted internal opt-in. Playback commands remain disabled by default, and settings writes are not yet implemented:
 
 - **MQTT** for live device state and commands.
 - **REST / GraphQL** for discovering devices, retrieving metadata and changing persistent settings.
@@ -440,7 +549,9 @@ The project currently declares support for the following environments:
 
 Node.js 24 is recommended for development. Node.js 22.13.0 or newer is needed for the current ESLint development tooling.
 
-The backend and read-only SmartSpeaker have been physically commissioned with a real Toniebox 2 in an isolated Raspberry Pi environment using Homebridge 2.4.0 and HAP-NodeJS 2.2.2. General installation compatibility, broader HomeKit functionality and long-term unattended reliability remain under development. This does not expand the declared compatibility ranges or establish physical validation across every supported Homebridge version.
+The backend, read-only SmartSpeaker and guarded playback controls have been physically commissioned with a real Toniebox 2 in isolated Raspberry Pi environments using Homebridge 2.4.0 and HAP-NodeJS 2.2.2. Playback-control commissioning required explicit trusted command enablement.
+
+General installation compatibility, broader HomeKit functionality and long-term unattended reliability remain under development. This does not expand the declared compatibility ranges or establish physical validation across every supported Homebridge version.
 
 ### Building from source
 
@@ -462,7 +573,7 @@ Automated GitHub Actions workflows validate the project across Node.js 22 and 24
 
 Automated tests run offline using synthetic data, controlled fixtures and mocked Homebridge interfaces. No Toniebox hardware, Tonies account or live MQTT connection is required to execute the test suite.
 
-Separate manual commissioning validated the backend against a real Toniebox 2 and Tonies Cloud in Increment 7A, followed by read-only SmartSpeaker presentation in Increment 8B.2. These results should not be confused with the automated GitHub Actions tests.
+Separate manual commissioning validated the backend against a real Toniebox 2 and Tonies Cloud in Increment 7A, followed by read-only SmartSpeaker presentation in Increment 8B.2 and guarded playback controls in Increment 8B.3C. These results should not be confused with the automated GitHub Actions tests.
 
 ### Technical Documentation
 
