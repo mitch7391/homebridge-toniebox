@@ -455,3 +455,58 @@ for (const enabled of [undefined, false, true, 'true']) {
     f.runtime.launch(); await drain(); assert.deepEqual(seen, [enabled === true, enabled === true]);
   });
 }
+
+test('runtime forwards coalesced battery authority changes from the real coordinator', async () => {
+  const { TextEncoder } = globalThis;
+  const snapshots = [], jobs = new Set(); let lifecycle, coordinator, degraded = false;
+  const diagnostics = { rejectedEntries: 0, degradedEntries: 0, duplicateEntries: 0, ambiguousRoutingEntries: 0, continuationDetected: false };
+  const ok = value => ({ ok: true, value, diagnostics });
+  const f = fixture({ dependencies: {
+    coordinatorFactory: (onStatus, onProductionChange) => coordinator = createAccountCoordinator({ onStatus, onProductionChange,
+      clock: { now: () => ({ monotonicMs: 0, wallMs: 0 }) }, scheduler: { schedule: fn => {
+        jobs.add(fn); return () => jobs.delete(fn);
+      } },
+      authClient: { login: async () => ({ ok: true, tokens: { accessToken: 'SYNTHETIC', refreshToken: 'SYNTHETIC',
+        tokenType: 'Bearer', expiresInSeconds: 300 } }), refresh: async () => {
+        throw new Error('Unexpected refresh');
+      } },
+      discoveryClient: { getAccount: async () => ok({ id: 'SYNTHETIC', identitySource: 'uuid' }),
+        getHouseholds: async () => ok([{ id: 'SYNTHETIC_HOUSE' }]),
+        getTonieboxes: async () => degraded ? { ...ok([]), diagnostics: { ...diagnostics, rejectedEntries: 1 } }
+          : ok([{ id: 'SYNTHETIC_ROUTE', macAddress: 'SYNTHETIC_MAC',
+            product: 'tb2', generation: 'tng', features: ['playbackControls'] }]) },
+      lifecycleFactory: options => {
+        lifecycle = options; return { start: () => options.onStatus({ phase: 'ready', connected: true, session: 1 }),
+          stop() {}, getStatus: () => ({ phase: 'idle', connected: false }) };
+      },
+    }),
+    presentationFactory: reader => ({ refresh() {
+      snapshots.push(reader.getDevice('SYNTHETIC_ROUTE'));
+    }, stop() {} }),
+  } });
+  f.runtime.launch(); await drain();
+  const send = (topic, value) => lifecycle.onMessage({ routeId: 'SYNTHETIC_ROUTE', topic: 'external/toniebox/SYNTHETIC_MAC/' + topic,
+    payload: new TextEncoder().encode(JSON.stringify(value)), session: 1, retained: false, qos: 1, duplicate: false, receivedAtMs: 1 });
+  send('online-state', { onlineState: 'connected' }); send('metrics/battery', { percent: 64, status: 'charging' }); await drain();
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, 1);
+  const count = snapshots.length;
+  send('online-state', { onlineState: 'disconnected' }); send('online-state', { onlineState: 'connected' }); await drain();
+  assert.equal(snapshots.length, count + 1);
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, undefined);
+  assert.equal(snapshots.at(-1).state.topics['metrics/battery'].value.percent, 64);
+  send('metrics/battery', { percent: 64, status: 'charging' }); await drain();
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, 1);
+  const installed = lifecycle;
+  degraded = true; await coordinator.discover(); await drain();
+  assert.equal(coordinator.getProductionInventory().authority, 'last-known');
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, undefined);
+  send('metrics/battery', { percent: 18, status: 'charging' }); await drain();
+  assert.equal(snapshots.at(-1).state.topics['metrics/battery'].value.percent, 18);
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, undefined);
+  degraded = false; await coordinator.discover(); await drain();
+  assert.equal(coordinator.getProductionInventory().authority, 'current'); assert.equal(lifecycle, installed);
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, undefined);
+  send('metrics/battery', { percent: 18, status: 'charging' }); await drain();
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, 1);
+  f.runtime.stop(); assert.equal(jobs.size, 0);
+});

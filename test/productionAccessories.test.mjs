@@ -121,13 +121,197 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
   };
   const unavailable = characteristic => assert.rejects(characteristic.handleGetRequest(), e => e === H.SERVICE_COMMUNICATION_FAILURE);
 
+  const batteryObservation = (value, overrides = {}) => ({
+    ...observation(), state: { identity: observation().state.identity, batteryChargingSession: 1,
+      topics: { 'online-state': { value: { onlineState: 'connected' }, session: 1, retained: false, receivedAtMs: 1 },
+        'metrics/battery': { value, session: 1, retained: false, receivedAtMs: 2 } } }, ...overrides,
+  });
+  const batteryChars = f => {
+    const service = f.accessory().getService(S.Battery);
+    return [C.BatteryLevel, C.ChargingState, C.StatusLowBattery].map(type => service.getCharacteristic(type));
+  };
+  for (const [percent, displayed, low] of [[0, 0, 1], [100, 100, 0], [19.8, 20, 1], [20, 20, 1], [20.4, 20, 1], [20.5, 21, 0]]) {
+    await t.test('Battery rounded mapping and low threshold: ' + percent, async () => {
+      const f = setup(); f.observation = batteryObservation({ percent, status: 'charging' }); await f.refresh();
+      const [level, charging, warning] = batteryChars(f);
+      assert.equal(await level.handleGetRequest(), displayed);
+      assert.equal(await warning.handleGetRequest(), low);
+      assert.equal(await charging.handleGetRequest(), C.ChargingState.CHARGING);
+      assert.equal(f.accessory().getService(S.Switch), undefined);
+    });
+  }
+  for (const percent of [undefined, -1, 101, NaN, Infinity, '64']) {
+    await t.test('Battery invalid percentage is unavailable: ' + String(percent), async () => {
+      const f = setup(); f.observation = batteryObservation({ percent, status: 'discharging' }); await f.refresh();
+      const [level, charging, low] = batteryChars(f);
+      await unavailable(level); await unavailable(low);
+      assert.equal(await charging.handleGetRequest(), C.ChargingState.NOT_CHARGING);
+    });
+  }
+  for (const status of [undefined, 'future', 'CHARGING', 'charged']) {
+    await t.test('Battery never infers charging: ' + String(status), async () => {
+      const f = setup(); f.observation = batteryObservation({ percent: 100, status, raw: 100, current: 1 }); await f.refresh();
+      const [level, charging] = batteryChars(f);
+      assert.equal(await level.handleGetRequest(), 100); await unavailable(charging);
+    });
+  }
+  for (const mode of ['retained', 'offline', 'unknown', 'transport', 'session', 'barrier']) {
+    await t.test('Battery percentage survives but charging loses authority: ' + mode, async () => {
+      const f = setup(); f.observation = batteryObservation({ percent: 15, status: 'charging' });
+      const o = f.observation;
+      if (mode === 'retained') {
+        o.state.topics['metrics/battery'].retained = true;
+      }
+      if (mode === 'offline' || mode === 'unknown') {
+        o.state.topics['online-state'].value.onlineState = mode;
+      }
+      if (mode === 'transport') {
+        o.transport.status = 'disconnected';
+      }
+      if (mode === 'session') {
+        o.transport.session = 2;
+      }
+      if (mode === 'barrier') {
+        o.state.batteryChargingSession = undefined;
+      }
+      await f.refresh(); const [level, charging, low] = batteryChars(f);
+      assert.equal(await level.handleGetRequest(), 15); assert.equal(await low.handleGetRequest(), 1);
+      await unavailable(charging);
+    });
+  }
+  await t.test('Battery real-HAP independent same-value recovery, events, linking and lifecycle', async () => {
+    const f = setup({ enablePlaybackCommands: true }); await f.refresh();
+    const a = f.accessory(), service = a.getService(S.Battery), playback = a.getService(S.Switch);
+    assert.equal(service.subtype, 'battery'); assert.ok(playback.linkedServices.includes(service));
+    assert.equal(a.getService(S.SmartSpeaker).isPrimaryService, true);
+    const chars = batteryChars(f), events = chars.map(() => []);
+    chars.forEach((c, i) => c.on('change', e => events[i].push(e.newValue)));
+    for (const c of chars) {
+      await unavailable(c);
+    }
+    f.observation = batteryObservation({ percent: 64, status: 'charging' }); await f.refresh();
+    assert.deepEqual(events, [[64], [1], [0]]);
+    await f.refresh(); assert.deepEqual(events, [[64], [1], [0]]);
+    f.observation = batteryObservation({ percent: 64 }); await f.refresh(); await unavailable(chars[1]);
+    f.observation = batteryObservation({ percent: 64, status: 'charging' });
+    assert.equal(await chars[1].handleGetRequest(), 1); // GET clears status before refresh.
+    await f.refresh(); assert.deepEqual(events[1], [1, 1]);
+    assert.equal(a.getService(S.Battery), service); assert.equal(playback.linkedServices.length, 1);
+    f.inventory = inventory([], account, 'last-known'); await f.refresh();
+    for (const c of chars) {
+      await unavailable(c);
+    }
+    f.inventory = inventory(); await f.refresh();
+    assert.equal(await chars[0].handleGetRequest(), 64);
+    f.manager.stop(); for (const c of chars) {
+      await unavailable(c);
+    }
+  });
+  for (const [index, name, expected] of [[0, 'BatteryLevel', 20], [2, 'StatusLowBattery', 1]]) {
+    await t.test(name + ' emits exactly one same-value recovery after GET clears status', async () => {
+      const f = setup(); await f.refresh();
+      const characteristic = batteryChars(f)[index], events = [];
+      characteristic.on('change', event => events.push(event.newValue));
+      f.observation = batteryObservation({ percent: 20 }); await f.refresh();
+      assert.deepEqual(events, [expected]);
+      f.observation = batteryObservation({ status: 'discharging' }); await f.refresh();
+      await unavailable(characteristic); assert.deepEqual(events, [expected]);
+      f.observation = batteryObservation({ percent: 20 });
+      assert.equal(await characteristic.handleGetRequest(), expected);
+      assert.equal(characteristic.statusCode, H.SUCCESS); assert.deepEqual(events, [expected]);
+      await f.refresh(); assert.deepEqual(events, [expected, expected]);
+      await f.refresh(); assert.deepEqual(events, [expected, expected]);
+    });
+  }
+
+  for (const kind of ['ordinary', 'recovery', 'unavailable']) {
+    await t.test('Battery ' + kind + ' failure is local and rearms same-value recovery', async () => {
+      const f = setup({ enablePlaybackCommands: true });
+      f.observation = batteryObservation({ percent: 60, status: 'discharging' }); await f.refresh();
+      const [level, charging, low] = batteryChars(f);
+      const method = kind === 'recovery' ? 'sendEventNotification' : 'updateValue';
+      const events = [];
+      level.on('change', event => events.push(event.newValue));
+      if (kind === 'recovery') {
+        f.observation = batteryObservation({ status: 'discharging' }); await f.refresh();
+        await unavailable(level);
+      }
+      const original = level[method]; let failures = 0;
+      level[method] = function (value, ...args) {
+        if ((value instanceof Error) === (kind === 'unavailable')) {
+          failures++; throw new Error('SYNTHETIC');
+        }
+        return original.call(this, value, ...args);
+      };
+      f.observation = batteryObservation(kind === 'unavailable' ? { status: 'charging' } : { percent: 15, status: 'charging' });
+      await f.refresh(); level[method] = original;
+      assert.equal(failures, 1); assert.deepEqual(events, []);
+      assert.equal(charging.value, 1); assert.equal(charging.statusCode, H.SUCCESS);
+      if (kind === 'unavailable') {
+        assert.equal(low.statusCode, H.SERVICE_COMMUNICATION_FAILURE);
+      } else {
+        assert.equal(low.value, 1); assert.equal(low.statusCode, H.SUCCESS);
+        assert.equal(level.statusCode, H.SERVICE_COMMUNICATION_FAILURE);
+      }
+      assert.equal(f.current().statusCode, H.SUCCESS);
+      f.observation = batteryObservation({ percent: 60, status: 'charging' });
+      assert.equal(await level.handleGetRequest(), 60);
+      await f.refresh(); assert.deepEqual(events, [60]);
+      await f.refresh(); assert.deepEqual(events, [60]);
+    });
+  }
+
+  await t.test('throwing recovery listener cannot undo reentrant shutdown', async () => {
+    const f = setup(); await f.refresh(); const chars = batteryChars(f);
+    let calls = 0;
+    chars[0].once('change', () => {
+      calls++; f.manager.stop(); throw new Error('SYNTHETIC');
+    });
+    f.observation = batteryObservation({ percent: 20, status: 'charging' }); await f.refresh();
+    assert.equal(calls, 1);
+    for (const c of chars) {
+      assert.equal(c.statusCode, H.SERVICE_COMMUNICATION_FAILURE); await unavailable(c);
+    }
+  });
+
+  await t.test('Battery identity isolation, account replacement and failed publication', async () => {
+    const first = device(), second = device('SECOND', 'OTHER_MAC');
+    const f = setup({ read: value => {
+      const id = value.reads.at(-1)[0], d = id === first.routeId ? first : second;
+      const o = batteryObservation({ percent: id === first.routeId ? 20 : 80, status: 'discharging' });
+      o.state.identity = { id: d.routeId, macAddress: d.macAddress }; return o;
+    } });
+    f.inventory = inventory([first, second]); await f.refresh();
+    const levels = [0, 1].map(i => f.accessory(i).getService(S.Battery).getCharacteristic(C.BatteryLevel));
+    assert.deepEqual(await Promise.all(levels.map(c => c.handleGetRequest())), [20, 80]);
+    f.inventory = inventory([second]); await f.refresh();
+    await unavailable(levels[0]); assert.equal(await levels[1].handleGetRequest(), 80);
+    f.inventory = inventory([second], 'SECOND_ACCOUNT'); await f.refresh();
+    await unavailable(levels[1]); assert.equal(f.published.length, 3);
+    assert.notEqual(f.accessory(1).UUID, f.accessory(2).UUID);
+    const broken = setup({ publish() {
+      throw new Error('SYNTHETIC');
+    } });
+    broken.observation = batteryObservation({ percent: 50, status: 'charging' }); await broken.refresh();
+    for (const c of batteryChars(broken)) {
+      await unavailable(c);
+    }
+  });
+  await t.test('Battery recovery notification reentrancy cannot resurrect a stopped accessory', async () => {
+    const f = setup(); await f.refresh(); const chars = batteryChars(f);
+    chars[0].once('change', () => f.manager.stop());
+    f.observation = batteryObservation({ percent: 64, status: 'charging' }); await f.refresh();
+    for (const c of chars) {
+      await unavailable(c); assert.equal(c.statusCode, H.SERVICE_COMMUNICATION_FAILURE);
+    }
+  });
   await t.test('construction is inert; publication is coalesced, external, primary and minimal', async () => {
     const before = scheduled.size, f = setup(); assert.equal(scheduled.size, before); assert.equal(f.published.length, 0);
     f.manager.refresh(); f.manager.refresh(); await drain();
     assert.equal(f.published.length, 1); assert.equal(f.published[0].plugin, 'homebridge-toniebox');
     const a = f.accessory(), speaker = a.getService(S.SmartSpeaker);
     assert.equal(a.category, hap.Categories.SPEAKER); assert.equal(speaker.isPrimaryService, true);
-    assert.deepEqual(a.services.map(s => s.UUID).sort(), [S.AccessoryInformation.UUID, S.SmartSpeaker.UUID].sort());
+    assert.deepEqual(a.services.map(s => s.UUID).sort(), [S.AccessoryInformation.UUID, S.SmartSpeaker.UUID, S.Battery.UUID].sort());
     for (const type of [C.Volume, C.Mute, C.AirPlayEnable, C.On]) {
       assert.equal(speaker.testCharacteristic(type), false);
     }
@@ -361,6 +545,21 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
         message('playback/state', initial, true); await drain();
         assert.equal(await f.current().handleGetRequest(), expected); // No live event or physical interaction.
         assert.equal(coordinator.getDevice('SYNTHETIC_ROUTE').freshness['playback/state'], 'retained');
+        message('metrics/battery', { percent: 20, status: 'charging' }, true); await drain();
+        const [batteryLevel, batteryCharging, batteryLow] = batteryChars(f);
+        assert.equal(await batteryLevel.handleGetRequest(), 20); await unavailable(batteryCharging);
+        message('metrics/battery', { percent: 20, status: 'charging' }); await drain();
+        assert.equal(await batteryCharging.handleGetRequest(), C.ChargingState.CHARGING);
+        message('online-state', { onlineState: 'disconnected' });
+        message('online-state', { onlineState: 'connected' });
+        message('playback/state', initial);
+        await drain(); // Intermediate offline state is deliberately hidden from presentation.
+        await unavailable(batteryCharging);
+        assert.equal(await batteryLevel.handleGetRequest(), 20); assert.equal(await batteryLow.handleGetRequest(), 1);
+        message('metrics/battery', { percent: 20, status: 'charging' }, true); await drain();
+        await unavailable(batteryCharging);
+        message('metrics/battery', { percent: 20, status: 'charging' }); await drain();
+        assert.equal(await batteryCharging.handleGetRequest(), C.ChargingState.CHARGING);
         for (session = 2; session <= 4; session++) {
           lifecycles[0].onStatus({ phase: 'connecting', connected: false }); await drain();
           assert.equal(f.jobs.size, 1); const late = [...f.jobs][0].fn;
@@ -392,6 +591,59 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
         manager.stop(); coordinator.stop();
       }
       assert.equal(jobs.size, 0);
+    });
+  }
+  for (const during of [false, true]) {
+    await t.test('degraded discovery without intermediate HAP refresh, intervening battery=' + during, async () => {
+      const f = setup(); let degraded = false, lane;
+      const ok = value => ({ ok: true, value, diagnostics: {
+        rejectedEntries: 0, degradedEntries: 0, duplicateEntries: 0, ambiguousRoutingEntries: 0, continuationDetected: false,
+      } });
+      const coordinator = createAccountCoordinator({
+        clock: { now: () => ({ monotonicMs: 0, wallMs: 0 }) }, scheduler: { schedule: () => () => {} },
+        authClient: { login: async () => ({ ok: true, tokens: {
+          accessToken: 'SYNTHETIC_ACCESS', refreshToken: 'SYNTHETIC_REFRESH', expiresInSeconds: 300, tokenType: 'Bearer',
+        } }), refresh: deny },
+        discoveryClient: { getAccount: async () => ok({ id: account, identitySource: 'uuid' }),
+          getHouseholds: async () => ok([{ id: 'SYNTHETIC_HOUSE' }]),
+          getTonieboxes: async () => degraded ? { ...ok([]), diagnostics: { ...ok([]).diagnostics, rejectedEntries: 1 } }
+            : ok([{ ...device(), id: device().routeId, product: 'tb2', generation: 'tng', features: ['playbackControls'] }]) },
+        lifecycleFactory: options => {
+          lane = options;
+          return { start: () => options.onStatus({ phase: 'ready', connected: true, session: 1 }),
+            stop() {}, getStatus: () => ({ phase: 'idle', connected: false }) };
+        },
+      });
+      // Deliberately deliver only the final refresh. The backend must remember the authority loss.
+      f.reader.getProductionInventory = () => coordinator.getProductionInventory();
+      f.reader.getDevice = id => coordinator.getDevice(id);
+      const send = (topic, value) => lane.onMessage({ routeId: device().routeId, topic: 'external/toniebox/' + mac + '/' + topic,
+        payload: new TextEncoder().encode(JSON.stringify(value)), session: 1, retained: false, receivedAtMs: 1, qos: 1, duplicate: false });
+      try {
+        coordinator.setCredentials({ username: 'SYNTHETIC', password: 'SECRET' }); coordinator.start(); await coordinator.discover();
+        const installed = lane;
+        send('online-state', { onlineState: 'connected' }); send('metrics/battery', { percent: 64, status: 'charging' });
+        await f.refresh(); const [level, charging, low] = batteryChars(f);
+        assert.equal(charging.value, 1); assert.equal(charging.statusCode, H.SUCCESS);
+        degraded = true; await coordinator.discover();
+        assert.equal(coordinator.getProductionInventory().authority, 'last-known');
+        if (during) {
+          send('metrics/battery', { percent: 15, status: 'charging' });
+        }
+        degraded = false; await coordinator.discover(); assert.equal(lane, installed);
+        assert.equal(coordinator.getProductionInventory().authority, 'current');
+        await f.refresh(); assert.equal(charging.statusCode, H.SERVICE_COMMUNICATION_FAILURE);
+        assert.equal(await level.handleGetRequest(), during ? 15 : 64); assert.equal(await low.handleGetRequest(), during ? 1 : 0);
+        await unavailable(charging);
+        send('metrics/battery', { percent: 64, status: 'charging' }); await f.refresh();
+        assert.equal(await charging.handleGetRequest(), 1);
+        degraded = true; await coordinator.discover(); await f.refresh();
+        for (const characteristic of [level, charging, low]) {
+          assert.equal(characteristic.statusCode, H.SERVICE_COMMUNICATION_FAILURE); await unavailable(characteristic);
+        }
+      } finally {
+        coordinator.stop();
+      }
     });
   }
   await t.test('HAP reads reread backend state even before a deferred refresh hint is processed', async () => {
@@ -650,7 +902,8 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
       pending.resolve({ ok: true, outcome: 'confirmed' }); await write;
       assert.equal(f.target().value, value); assert.equal(f.current().value, value);
       assert.equal(await f.target().handleGetRequest(), value); assert.equal(f.accessory().UUID, expectedUuid);
-      assert.deepEqual(f.accessory().services.map(x => x.UUID).sort(), [S.AccessoryInformation.UUID, S.SmartSpeaker.UUID, S.Switch.UUID].sort());
+      assert.deepEqual(f.accessory().services.map(x => x.UUID).sort(),
+        [S.AccessoryInformation.UUID, S.SmartSpeaker.UUID, S.Switch.UUID, S.Battery.UUID].sort());
       assert.equal(f.jobs.size, 0);
     });
   }
@@ -848,6 +1101,21 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
             settled = true;
           });
           await drain(); assert.equal(calls.length, 1); assert.equal(settled, false); // PUBACK alone is insufficient.
+          // A Battery notification and its fallback may both fail while the real coordinator awaits evidence.
+          const [level, charging, low] = batteryChars(f);
+          let failures = 0;
+          const notify = level.sendEventNotification, update = level.updateValue;
+          level.sendEventNotification = level.updateValue = () => {
+            failures++; throw new Error('SYNTHETIC');
+          };
+          message('metrics/battery', { percent: 15, status: 'charging' }); await drain();
+          level.sendEventNotification = notify; level.updateValue = update;
+          assert.equal(failures, 2); assert.equal(settled, false); assert.equal(calls[0].opts.signal.aborted, false);
+          assert.equal(charging.value, 1); assert.equal(low.value, 1);
+          for (const characteristic of [f.current(), target, on]) {
+            assert.equal(characteristic.statusCode, H.SUCCESS);
+          }
+          assert.equal(on.value, true); assert.equal(target.value, C.TargetMediaState.PLAY);
           assert.equal(f.current().value, C.CurrentMediaState.PLAY);
           message('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: true }); await pause; await drain();
           assert.equal(f.current().value, C.CurrentMediaState.PAUSE); assert.equal(target.value, C.TargetMediaState.PAUSE);

@@ -1596,3 +1596,97 @@ for (const order of ['failure-first', 'state-first']) {
     assert.equal(f.publications.length, 1); f.c.stop();
   });
 }
+
+function batteryMessage(f, topic, value, patch = {}, lane = f.lifecycles[0], id = 'SYNTHETIC_A') {
+  productionMessage(f, { routeId: id, topic: 'external/toniebox/' + id + '_MAC/' + topic,
+    payload: new TextEncoder().encode(JSON.stringify(value)), retained: false, ...patch }, lane);
+}
+
+for (const during of [false, true]) {
+  test('charging requires fresh live evidence after retained inventory degradation, intervening message=' + during, async () => {
+    const f = productionFixture(); await f.begin();
+    const current = () => f.c.getDevice('SYNTHETIC_A');
+    const online = () => batteryMessage(f, 'online-state', { onlineState: 'connected' });
+    const send = (percent, patch) => batteryMessage(f, 'metrics/battery', { percent, status: 'charging' }, patch);
+    online(); send(50); const before = current();
+    assert.equal(before.state.batteryChargingSession, 1);
+    await f.c.discover(); assert.equal(current().state.batteryChargingSession, 1);
+    f.boxesResult = { ...ok([]), diagnostics: { ...diagnostics, rejectedEntries: 1 } };
+    await f.c.discover(); assert.equal(f.c.getProductionInventory().authority, 'last-known');
+    assert.equal(current().state.batteryChargingSession, undefined);
+    if (during) {
+      send(19); assert.equal(current().state.batteryChargingSession, undefined);
+    }
+    f.boxesResult = undefined; await f.c.discover();
+    assert.equal(f.c.getProductionInventory().authority, 'current');
+    assert.equal(f.lifecycles.length, 1); assert.equal(f.lifecycles[0].starts, 1); assert.equal(f.lifecycles[0].stops, 0);
+    assert.deepEqual(current().transport, before.transport);
+    assert.equal(current().state.batteryChargingSession, undefined);
+    online(); online();
+    batteryMessage(f, 'playback/state', { tonie: 'SYNTHETIC', paused: false });
+    send(30, { retained: true }); send(101); send(31, { session: 2 });
+    assert.equal(current().state.topics['metrics/battery'].value.percent, during ? 19 : 50);
+    assert.equal(current().state.batteryChargingSession, undefined);
+    batteryMessage(f, 'metrics/battery', { percent: 20 });
+    assert.deepEqual(current().state.topics['metrics/battery'].value, { percent: 20 });
+    assert.equal(current().state.batteryChargingSession, undefined);
+    send(20); assert.equal(current().state.batteryChargingSession, 1);
+  });
+}
+
+test('synchronous slot startup obeys degraded inventory and retired slots cannot grant charging', async () => {
+  const lanes = [];
+  const f = fixture({ options: { lifecycleFactory: options => {
+    const lane = { options, start() {
+      options.onStatus({ phase: 'ready', connected: true, session: 1 });
+      batteryMessage(f, 'online-state', { onlineState: 'connected' }, {}, lane);
+      batteryMessage(f, 'metrics/battery', { percent: 50, status: 'charging' }, {}, lane);
+    }, stop() {}, getStatus: () => ({ phase: 'idle', connected: false }) };
+    lanes.push(lane); return lane;
+  } } });
+  await f.begin();
+  const first = () => f.c.getDevice('SYNTHETIC_A');
+  assert.equal(first().state.batteryChargingSession, 1);
+  f.boxes = [box(undefined, { features: [] }), box('SYNTHETIC_B')];
+  await f.c.discover();
+  assert.equal(f.c.getProductionInventory().authority, 'last-known');
+  assert.equal(lanes.length, 2); assert.equal(first().state.batteryChargingSession, undefined);
+  assert.equal(first().state.topics['metrics/battery'].value.percent, 50);
+  f.boxes = [box(), box('SYNTHETIC_B')]; await f.c.discover();
+  assert.equal(f.c.getProductionInventory().authority, 'current');
+  assert.equal(lanes.length, 2);
+  batteryMessage(f, 'metrics/battery', { percent: 5, status: 'charging' }, {}, lanes[0]);
+  assert.equal(first().state.batteryChargingSession, undefined);
+  assert.equal(first().state.topics['metrics/battery'].value.percent, 50);
+  batteryMessage(f, 'metrics/battery', { percent: 25, status: 'discharging' }, {}, lanes[1]);
+  assert.equal(first().state.batteryChargingSession, 1);
+  assert.deepEqual(f.c.getDevice('SYNTHETIC_B').state.topics, {});
+  f.boxes = [box('SYNTHETIC_B')]; await f.c.discover();
+  assert.equal(first(), undefined); assert.equal(f.c.getDevice('SYNTHETIC_B').state.batteryChargingSession, undefined);
+  f.c.stop(); assert.equal(f.c.getDevice('SYNTHETIC_B'), undefined);
+});
+for (const mode of ['revoke', 'replace', 'stop']) {
+  test('battery authority retires on account ' + mode, async () => {
+    const f = fixture(); await f.begin();
+    batteryMessage(f, 'online-state', { onlineState: 'connected' });
+    batteryMessage(f, 'metrics/battery', { percent: 40, status: 'charging' });
+    assert.equal(f.c.getDevice('SYNTHETIC_A').state.batteryChargingSession, 1);
+    if (mode === 'revoke') {
+      f.c.invalidate();
+    } else if (mode === 'replace') {
+      f.c.setCredentials({ ...credentials, username: 'REPLACEMENT' });
+      f.account = { id: 'OTHER_ACCOUNT', identitySource: 'uuid' };
+      f.advance(30000); // Existing token manager minimum grant interval spans credential replacement.
+      f.c.start(); assert.equal((await f.c.discover()).ok, true);
+      assert.equal(f.c.getProductionInventory().accountUuid, 'OTHER_ACCOUNT');
+    } else {
+      f.c.stop();
+    }
+    batteryMessage(f, 'metrics/battery', { percent: 99, status: 'charging' });
+    if (mode === 'replace') {
+      assert.deepEqual(f.c.getDevice('SYNTHETIC_A').state.topics, {});
+    } else {
+      assert.equal(f.c.getDevice('SYNTHETIC_A'), undefined);
+    }
+  });
+}

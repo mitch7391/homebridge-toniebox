@@ -19,6 +19,7 @@ export interface PresentationTiming {
 // Apple HMCharacteristicValueCurrentMediaState.unknown = 3; absent from HAP-NodeJS 2.2.2 constants.
 // https://developer.apple.com/documentation/homekit/hmcharacteristicvaluecurrentmediastate
 const APPLE_MEDIA_UNKNOWN = 3;
+const LOW_BATTERY_THRESHOLD_PERCENT = 20;
 const OFFLINE_GRACE_MS = 10000;
 const CONTROL_TRANSPORT_GRACE_MS = 10000;
 const SWITCH_WAKE_GRACE_MS = 5000;
@@ -52,12 +53,15 @@ export interface ProductionPresentation { refresh(): void; stop(): void }
 // External accessories cannot be publicly unpublished. Bound the process-lifetime registry too.
 const MAX_EXTERNAL_ACCESSORIES = 100;
 const owners = new WeakSet<API>();
+type BatteryKind = 'level' | 'charging' | 'low';
+interface BatterySlot { readonly kind: BatteryKind; readonly characteristic: Characteristic; recovery: boolean }
 interface Entry {
   readonly uuid: string;
   accessory?: PlatformAccessory;
   current?: Characteristic;
   target?: Characteristic;
   playbackSwitch?: Characteristic;
+  battery?: BatterySlot[];
   readonly switchPresentation: PresentationSlot<boolean>;
   readonly targetPresentation: PresentationSlot<number>;
   controlGeneration: number;
@@ -714,6 +718,65 @@ export class ProductionAccessories implements ProductionPresentation {
     entry.confirmed = undefined;
     return APPLE_MEDIA_UNKNOWN;
   }
+  #batteryValue(entry: Entry, kind: BatteryKind): number {
+    const epoch = this.#epoch;
+    const route = this.#route(entry);
+    const observation = route && this.#reader?.getDevice(route.routeId, 'production');
+    const still = this.#route(entry);
+    if (!route || !still || epoch !== this.#epoch || still.routeId !== route.routeId
+      || !observation || observation.state.identity.id !== route.routeId
+      || observation.state.identity.macAddress !== route.macAddress) {
+      throw this.#unavailable();
+    }
+    const snapshot = observation.state.topics?.['metrics/battery'];
+    const C = this.#api.hap.Characteristic;
+    if (kind === 'charging') {
+      const online = observation.state.topics?.['online-state'];
+      const session = observation.transport.session;
+      if (!Number.isSafeInteger(session) || observation.transport.status !== 'connected'
+        || observation.state.batteryChargingSession !== session
+        || online?.session !== session || online.value.onlineState !== 'connected'
+        || !snapshot || snapshot.session !== session || snapshot.retained !== false) {
+        throw this.#unavailable();
+      }
+      if (snapshot.value.status === 'charging') {
+        return C.ChargingState.CHARGING;
+      }
+      if (snapshot.value.status === 'discharging') {
+        return C.ChargingState.NOT_CHARGING;
+      }
+      throw this.#unavailable();
+    }
+    const percent = snapshot?.value.percent;
+    if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0 || percent > 100) {
+      throw this.#unavailable();
+    }
+    const level = Math.round(percent);
+    return kind === 'level' ? level : level <= LOW_BATTERY_THRESHOLD_PERCENT
+      ? C.StatusLowBattery.BATTERY_LEVEL_LOW : C.StatusLowBattery.BATTERY_LEVEL_NORMAL;
+  }
+  #faultBattery(slot: BatterySlot): void {
+    slot.recovery = true;
+    try {
+      slot.characteristic.updateValue(this.#unavailable());
+    } catch { /* A failed HAP error update must not affect playback or sibling characteristics. */ }
+  }
+  #syncBattery(entry: Entry): void {
+    for (const slot of entry.battery ?? []) {
+      try {
+        const value = this.#batteryValue(entry, slot.kind);
+        if (slot.recovery || slot.characteristic.statusCode !== 0) {
+          // Consume before synchronous notification; reentrant faults can rearm independently.
+          slot.recovery = false;
+          slot.characteristic.sendEventNotification(value);
+        } else if (slot.characteristic.value !== value) {
+          slot.characteristic.updateValue(value);
+        }
+      } catch {
+        this.#faultBattery(slot);
+      }
+    }
+  }
   #build(entry: Entry): void {
     const { Service: S, Characteristic: C, Categories, HAPStatus } = this.#api.hap;
     // Generic wrapper name keeps Homebridge's publication logs free of the private device name.
@@ -786,6 +849,26 @@ export class ProductionAccessories implements ProductionPresentation {
           done(HAPStatus.INVALID_VALUE_IN_REQUEST); return;
         }
         this.#write(entry, value ? C.TargetMediaState.PLAY : C.TargetMediaState.PAUSE, done, true);
+      });
+    }
+    const battery = accessory.addService(S.Battery, 'Battery', 'battery');
+    entry.battery = [
+      { kind: 'level', characteristic: battery.getCharacteristic(C.BatteryLevel), recovery: true },
+      { kind: 'charging', characteristic: battery.getCharacteristic(C.ChargingState), recovery: true },
+      { kind: 'low', characteristic: battery.getCharacteristic(C.StatusLowBattery), recovery: true },
+    ];
+    accessory.getServiceById(S.Switch, 'playback')?.addLinkedService(battery);
+    for (const slot of entry.battery) {
+      this.#faultBattery(slot);
+      slot.characteristic.on('get', callback => {
+        let value: number;
+        try {
+          value = this.#batteryValue(entry, slot.kind);
+        } catch {
+          slot.recovery = true;
+          callback(HAPStatus.SERVICE_COMMUNICATION_FAILURE); return;
+        }
+        callback(null, value);
       });
     }
     const name = speaker.getCharacteristic(C.ConfiguredName);
@@ -865,6 +948,7 @@ export class ProductionAccessories implements ProductionPresentation {
           entry.playbackSwitch.updateValue(value);
         }
       }
+      this.#syncBattery(entry);
     } catch { /* Fault one accessory, never the backend or unrelated accessories. */
       this.#fault(entry);
     }
@@ -879,6 +963,9 @@ export class ProductionAccessories implements ProductionPresentation {
       this.#clearControl(entry.switchPresentation);
     } finally {
       entry.controlFaulting = faulting;
+    }
+    for (const slot of entry.battery ?? []) {
+      this.#faultBattery(slot);
     }
     this.#clearOutage(entry); entry.confirmed = undefined; entry.session = undefined;
     entry.targetRecoveryPending = true;
