@@ -416,3 +416,72 @@ test('recovery: same-session live playback wins over delayed retained snapshots'
     }
   }
 });
+
+for (const retained of [false, true]) {
+  test('battery authority requires online-before-live evidence; retained=' + retained, () => {
+    let s = createDeviceState(identity);
+    assert.equal(s.batteryChargingSession, undefined);
+    s = receive(s, 'metrics/battery', { percent: 64, status: 'charging' }, { retained }).state;
+    s = online(s);
+    assert.equal(s.batteryChargingSession, undefined);
+    s = receive(s, 'metrics/battery', { percent: 64, status: 'charging' }, { retained }).state;
+    assert.equal(s.batteryChargingSession, retained ? undefined : 1);
+    const repeated = online(s);
+    assert.equal(repeated.batteryChargingSession, s.batteryChargingSession);
+  });
+}
+test('battery barrier survives same-session offline recovery and is independent of playback', () => {
+  let s = receive(active(), 'metrics/battery', { percent: 20, status: 'charging' }).state;
+  assert.equal(s.batteryChargingSession, 1);
+  s = receive(s, 'online-state', { onlineState: 'disconnected' }).state;
+  s = online(s);
+  s = receive(s, 'playback/state', playing).state;
+  assert.equal(s.batteryChargingSession, undefined);
+  assert.equal(playbackActivity(s, connected), 'playing');
+  assert.equal(s.topics['metrics/battery'].value.percent, 20);
+  const ignored = receive(s, 'metrics/battery', { status: 'charging' }, { retained: true });
+  assert.equal(ignored.accepted, false); assert.equal(ignored.state, s);
+  s = receive(s, 'online-state', { onlineState: 'unknown' }).state;
+  s = receive(s, 'metrics/battery', { status: 'discharging' }).state;
+  s = online(s);
+  assert.equal(s.batteryChargingSession, undefined);
+  s = receive(s, 'metrics/battery', { status: 'discharging' }).state;
+  assert.equal(s.batteryChargingSession, 1);
+  assert.equal(s.playbackNeedsLiveUpdate, true);
+  assert.equal(s.topics['metrics/battery'].value.percent, undefined);
+});
+for (const value of [{ percent: 64 }, { percent: 64, status: 'future' }]) {
+  test('accepted battery replacement invalidates charging: ' + JSON.stringify(value), () => {
+    let s = receive(online(), 'metrics/battery', { percent: 50, status: 'charging' }).state;
+    s = receive(s, 'metrics/battery', value).state;
+    assert.equal(s.batteryChargingSession, undefined);
+    assert.deepEqual(s.topics['metrics/battery'].value, value);
+  });
+}
+test('rejected battery observations preserve authority; new sessions accept retained percentage only', () => {
+  const s = receive(online(), 'metrics/battery', { percent: 64, status: 'charging' }).state;
+  for (const result of [receive(s, 'metrics/battery', { percent: 101 }),
+    receive(s, 'metrics/battery', { status: 'discharging' }, { session: 2 }),
+    receive(s, 'metrics/battery', { percent: 2 }, { retained: true }),
+    receive(s, 'metrics/battery', { percent: 2 }, {}, { status: 'disconnected', session: 1 })]) {
+    assert.equal(result.accepted, false); assert.equal(result.state, s);
+  }
+  const transport = { status: 'connected', session: 2 };
+  let next = online(s, { session: 2 }, transport);
+  assert.notEqual(next.batteryChargingSession, transport.session);
+  next = receive(next, 'metrics/battery', { percent: 63, status: 'charging' }, { session: 2, retained: true }, transport).state;
+  assert.equal(next.batteryChargingSession, undefined);
+  next = receive(next, 'metrics/battery', { percent: 63, status: 'charging' }, { session: 2 }, transport).state;
+  assert.equal(next.batteryChargingSession, 2);
+});
+
+test('non-current inventory allows a live battery snapshot but never current charging activity', () => {
+  const state = active();
+  const parsed = parseMessage('external/toniebox/synthetic-box-a/metrics/battery', JSON.stringify({ percent: 20, status: 'charging' }));
+  const update = applyMessage(state, parsed, delivery, connected, false);
+  assert.equal(update.accepted, true);
+  assert.equal(update.state.topics['metrics/battery'].value.percent, 20);
+  assert.equal(update.state.batteryChargingSession, undefined);
+  assert.equal(playbackActivity(update.state, connected), 'playing');
+  assert.equal(applyMessage(update.state, parsed, delivery, connected, true).state.batteryChargingSession, 1);
+});

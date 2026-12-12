@@ -21,12 +21,23 @@ function sameValue(left: object | undefined, right: object): boolean {
     && entries.every(([key, value]) => Object.hasOwn(right, key) && value === right[key as keyof typeof right]);
 }
 
-/** Delivery order applies, except retained online/playback history cannot supersede same-session live evidence. */
+function currentOnline(state: DeviceState, transport: TransportContext): boolean {
+  const online = state.topics['online-state'];
+  return transport.status === 'connected' && online?.session === transport.session && online.value.onlineState === 'connected';
+}
+
+/** Discard charging authority without discarding the last reported battery snapshot. */
+export function invalidateCharging(state: DeviceState): DeviceState {
+  return state.batteryChargingSession === undefined ? state : { ...state, batteryChargingSession: undefined };
+}
+
+/** Delivery order applies, except retained online/playback/battery history cannot supersede same-session live evidence. */
 export function applyMessage(
   state: DeviceState,
   result: ParseResult,
   delivery: Delivery,
   transport: TransportContext,
+  inventoryCurrent = true,
 ): StateUpdate {
   const unchanged = { state, accepted: false, changed: false };
   if (result.kind !== 'parsed' || transport.status !== 'connected'
@@ -48,11 +59,21 @@ export function applyMessage(
   }
 
   const previous = state.topics[message.topic];
-  // Once online or playback state is observed live, retained history cannot supersede it in
+  // Once online, playback or battery state is observed live, retained history cannot supersede it in
   // this session. Receipt time cannot establish when the retained value was published.
-  if ((message.topic === 'online-state' || message.topic === 'playback/state') && delivery.retained
+  if ((message.topic === 'online-state' || message.topic === 'playback/state' || message.topic === 'metrics/battery') && delivery.retained
     && previous?.session === delivery.session && !previous.retained) {
     return unchanged;
+  }
+  let batteryChargingSession = state.batteryChargingSession;
+  if (message.topic === 'online-state' && message.value.onlineState !== 'connected') {
+    batteryChargingSession = undefined;
+  } else if (message.topic === 'metrics/battery') {
+    // Only evidence received while already online can authorise current charging.
+    // A later online report cannot retrospectively qualify this snapshot.
+    batteryChargingSession = inventoryCurrent && !delivery.retained && currentOnline(state, transport)
+      && (message.value.status === 'charging' || message.value.status === 'discharging')
+      ? delivery.session : undefined;
   }
   let playbackNeedsLiveUpdate = state.playbackNeedsLiveUpdate;
   if (message.topic === 'online-state' && message.value.onlineState !== 'connected') {
@@ -68,6 +89,7 @@ export function applyMessage(
     state: {
       ...state,
       playbackNeedsLiveUpdate,
+      batteryChargingSession,
       topics: { ...state.topics, [message.topic]: { ...metadata, value: { ...message.value } } },
     },
   };
@@ -85,11 +107,6 @@ export function snapshotFreshness(
     return 'last-known';
   }
   return snapshot.retained ? 'retained' : 'observed';
-}
-
-function currentOnline(state: DeviceState, transport: TransportContext): boolean {
-  const online = state.topics['online-state'];
-  return transport.status === 'connected' && online?.session === transport.session && online.value.onlineState === 'connected';
 }
 
 /**
