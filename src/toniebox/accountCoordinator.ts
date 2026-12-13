@@ -622,6 +622,10 @@ class Coordinator implements AccountCoordinator {
   }
   #install(c: Context, plan: ApprovedRoutePlan): Slot {
     const slot: Slot = { active: true, plan, state: createBackendState({ context: c.key }), status: { phase: 'idle', connected: false } };
+    // Install the gate before a lifecycle factory or start() can deliver buffered observations.
+    if (plan.lane === 'production') {
+      slot.state.setBatteryInventoryCurrent(this.#status.authority === 'current');
+    }
     const bound = slot.state.bind(plan);
     if (!bound.ok) {
       throw new Error('Invalid binding');
@@ -729,6 +733,8 @@ class Coordinator implements AccountCoordinator {
       this.#fatal('invalidated'); return;
     }
     this.#status = { ...this.#status, authority: decision.plan?.routes.length ? decision.authority : 'none' };
+    // Retained slots keep receiving telemetry. Revoke charging before command cancellation can reenter.
+    c.production?.state.setBatteryInventoryCurrent(this.#status.authority === 'current');
     if (this.#status.authority !== 'current') {
       this.#cancelCommands('invalidated');
     }

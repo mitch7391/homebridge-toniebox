@@ -87,6 +87,8 @@ export interface DeviceState {
   readonly settingsEvent?: TopicSnapshot<TopicValues['settings-applied']>;
   /** A non-connected report invalidates earlier playback evidence without erasing it. */
   readonly playbackNeedsLiveUpdate: boolean;
+  /** Session of qualifying live charging evidence; absent after battery authority invalidation. */
+  readonly batteryChargingSession?: number;
 }
 
 export interface StateUpdate {

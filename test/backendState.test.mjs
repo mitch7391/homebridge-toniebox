@@ -489,3 +489,49 @@ test('same binding preserves last-known state across proactive and recovery repl
     assert.notEqual(f.get().playback, 'playing');
   }
 });
+
+test('battery authority survives detached coalesced recovery without telemetry merging', () => {
+  const f = fixture(); active(f);
+  f.binding.onMessage(message('metrics/battery', { percent: 20, status: 'charging' }));
+  const initial = f.get(); assert.equal(initial.state.batteryChargingSession, initial.transport.session);
+  f.binding.onMessage(message('online-state', { onlineState: 'disconnected' }));
+  f.binding.onMessage(message('online-state', { onlineState: 'connected' }));
+  f.binding.onMessage(message('playback/state', playing));
+  const recovered = f.get();
+  assert.equal(recovered.state.batteryChargingSession, undefined);
+  assert.equal(recovered.state.topics['metrics/battery'].value.percent, 20);
+  assert.equal(initial.state.batteryChargingSession, 1);
+  const before = f.notices.length;
+  assert.equal(f.binding.onMessage(message('metrics/battery', { status: 'charging' }, { retained: true })).accepted, false);
+  assert.equal(f.notices.length, before);
+  f.binding.onMessage(message('metrics/battery', { status: 'discharging' }));
+  assert.equal(f.get().state.batteryChargingSession, 1);
+  assert.deepEqual(f.get().state.topics['metrics/battery'].value, { status: 'discharging' });
+  f.binding.onMessage(message('metrics/battery', { percent: -1 }));
+  assert.equal(f.get().state.batteryChargingSession, 1);
+  f.binding.onStatus({ phase: 'connecting', connected: false });
+  assert.equal(f.get().transport.status, 'disconnected');
+  f.binding.onStatus(ready(2));
+  assert.notEqual(f.get().transport.session, f.get().state.batteryChargingSession);
+  f.state.invalidate(); assert.equal(f.get(), undefined);
+});
+
+test('inventory loss preserves detached battery history and gates admission before notifications', () => {
+  const f = fixture(); active(f);
+  const send = percent => f.binding.onMessage(message('metrics/battery', { percent, status: 'charging' }));
+  send(35); const prior = f.get();
+  f.state.setBatteryInventoryCurrent(false);
+  assert.equal(prior.state.batteryChargingSession, 1);
+  assert.equal(f.get().state.batteryChargingSession, undefined);
+  assert.deepEqual(f.get().state.topics['metrics/battery'], prior.state.topics['metrics/battery']);
+  assert.equal(send(20).accepted, true);
+  assert.equal(f.get().state.batteryChargingSession, undefined);
+  f.state.setBatteryInventoryCurrent(true);
+  assert.equal(f.get().state.topics['metrics/battery'].value.percent, 20);
+  assert.equal(f.get().state.batteryChargingSession, undefined);
+  assert.deepEqual(send(20), { accepted: true, changed: false });
+  assert.equal(f.get().state.batteryChargingSession, 1);
+  assert.equal(f.get().playback, 'playing');
+  f.state.invalidate(); f.state.setBatteryInventoryCurrent(true);
+  assert.equal(send(80).accepted, false); assert.equal(f.get(), undefined);
+});

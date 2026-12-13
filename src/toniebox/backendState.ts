@@ -1,6 +1,6 @@
 import { parseMessage } from './parseMessage.js';
 import { validRoutePlan } from './routingPolicy.js';
-import { applyMessage, createDeviceState, playbackActivity, playbackPositionMs, sleepRemainingMs, snapshotFreshness } from './state.js';
+import { applyMessage, createDeviceState, invalidateCharging, playbackActivity, playbackPositionMs, sleepRemainingMs, snapshotFreshness } from './state.js';
 import type { MqttLifecycleStatus, MqttSessionMessage } from './mqttLifecycleTypes.js';
 import type { ApprovedRoutePlan } from './routingTypes.js';
 import type { DeviceState, StateTopic, TransportContext } from './types.js';
@@ -43,6 +43,8 @@ export interface BackendStateOptions {
 export interface BackendState {
   /** Atomic authority replacement; empty plans withdraw all routes without creating a connection. */
   bind(plan: ApprovedRoutePlan): { readonly ok: true; readonly binding: StateBinding } | { readonly ok: false; readonly reason: 'invalid-plan' | 'stale' };
+  /** Synchronous inventory barrier, independent of retained telemetry and MQTT session ownership. */
+  setBatteryInventoryCurrent(current: boolean): void;
   getStatus(): BackendStateStatus;
   /** Private detached data; nowMs is explicit, never an internal timer or clock read. */
   getDevice(routeId: string, nowMs?: number): DeviceObservation | undefined;
@@ -76,6 +78,7 @@ class AccountState implements BackendState {
   #transport: TransportContext;
   #status: BackendStateStatus = { phase: 'idle', devices: 0 };
   #terminal = false;
+  #batteryInventoryCurrent = true;
 
   constructor(options: BackendStateOptions) {
     this.#context = options.context;
@@ -136,6 +139,18 @@ class AccountState implements BackendState {
     };
     this.#notify({ kind: 'routes' });
     return { ok: true, binding: callbacks };
+  }
+
+  setBatteryInventoryCurrent(current: boolean): void {
+    if (this.#terminal || this.#batteryInventoryCurrent === current) {
+      return;
+    }
+    this.#batteryInventoryCurrent = current;
+    if (!current) {
+      for (const [id, state] of this.#states) {
+        this.#states.set(id, invalidateCharging(state));
+      }
+    }
   }
 
   #invalidStatus(binding: Binding, error: 'invalid-status' | 'generation-exhausted'): IntegrationResult {
@@ -216,7 +231,7 @@ class AccountState implements BackendState {
     }
     const update = applyMessage(state, parsed, {
       session: this.#session, retained: message.retained, receivedAtMs: message.receivedAtMs,
-    }, this.#transport);
+    }, this.#transport, this.#batteryInventoryCurrent);
     if (!update.accepted) {
       return reject('ignored-history');
     }
