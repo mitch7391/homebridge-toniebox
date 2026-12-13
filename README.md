@@ -17,7 +17,7 @@
 > [!IMPORTANT]
 > **This plugin is currently under development and is not ready for installation.**
 >
-> The Homebridge backend, external HomeKit SmartSpeaker and guarded playback controls have now been implemented and successfully commissioned against a real Toniebox 2 in a controlled Raspberry Pi environment. Playback commands remain disabled by default while broader functionality, configuration and long-term reliability testing continue. You're welcome to follow along as the project progresses!
+> The Homebridge backend, external HomeKit SmartSpeaker, guarded playback controls and native Battery service have now been implemented and successfully commissioned against a real Toniebox 2 in a controlled Raspberry Pi environment. Playback commands remain disabled by default while broader functionality, configuration and long-term reliability testing continue. You're welcome to follow along as the project progresses!
 
 **Homebridge Toniebox** is an independent project aiming to bring the Toniebox into the smart home through Homebridge.
 
@@ -39,12 +39,16 @@ The Homebridge plugin currently implements:
 - Playback recovery using usable current-session MQTT evidence, including retained snapshots, across ordinary connection replacement and isolated Homebridge restarts.
 - Guarded native SmartSpeaker Play/Pause scene actions and a grouped Playback Switch for direct playback control when explicitly enabled.
 - Observation-driven playback feedback, bounded physical-state confirmation and availability recovery.
+- A native HomeKit Battery service reporting battery percentage, charging status and low-battery warnings.
+- Last-known battery percentage retention during applicable device and connection outages, with safeguards against reporting stale charging information as current.
 
 Increment 8B.3 has completed guarded playback publishing, authorised command coordination and writable HomeKit playback integration. These controls have been physically commissioned using an isolated Homebridge instance and a trusted internal opt-in.
 
-Playback commands remain disabled by default. Normal Homebridge construction retains read-only SmartSpeaker behaviour, and general installation is not yet available.
+Increment 8B.4 has completed native Battery integration and physical commissioning. Battery information is visible in Apple Home through the grouped Playback Switch presentation, while compatible third-party HomeKit applications such as Eve can also display Battery information when playback commands are disabled.
 
-Volume control, battery and charging presentation, headphone status, sleep timer controls, additional device settings and configurable independent Playback Switch presentation remain under development.
+Playback commands remain disabled by default. Normal Homebridge construction retains read-only SmartSpeaker behaviour and Battery functionality, and general installation is not yet available.
+
+Volume control, headphone status, sleep timer controls, additional device settings and configurable independent Playback Switch presentation remain under development.
 
 Separately, initial research with Toniebox 2 demonstrated these proof-of-concept capabilities:
 
@@ -56,7 +60,7 @@ Separately, initial research with Toniebox 2 demonstrated these proof-of-concept
 - **Sleep timer:** View, set and cancel the bedtime timer.
 - **Device settings:** Access supported Toniebox configuration options.
 
-These capabilities were initially demonstrated through a separate proof of concept. Play/Pause functionality has subsequently been integrated into the Homebridge plugin, while the remaining capabilities are still under development.
+These capabilities were initially demonstrated through a separate proof of concept. Play/Pause functionality and Battery monitoring have subsequently been integrated into the Homebridge plugin, while the remaining capabilities are still under development.
 
 Which capabilities ultimately appear in Apple Home will depend on the accessory design and what HomeKit can sensibly support.
 
@@ -308,7 +312,7 @@ A separate Lightbulb-based volume slider remains a possible future enhancement, 
 
 The isolated presentation fixture passed **122 automated offline tests**. Findings from the nine scenarios and their limitations are documented in the [HomeKit Presentation Research](experiments/homekit-presentation/FINDINGS.md), separately from the synthetic [fixture and test procedures](experiments/homekit-presentation/README.md).
 
-This completes the presentation research stage, not production HomeKit integration. Increment 8B.1 subsequently established the backend-to-HomeKit contract, Increment 8B.2 introduced the first read-only production accessory, and Increment 8B.3C completed guarded playback-control integration. Other controls and additional services explored here remain planned functionality.
+This completes the presentation research stage, not production HomeKit integration. Increment 8B.1 subsequently established the backend-to-HomeKit contract, Increment 8B.2 introduced the first read-only production accessory, Increment 8B.3C completed guarded playback-control integration, and Increment 8B.4 completed native Battery integration. Other controls and additional services explored here remain planned functionality.
 
 ### ✅ Increment 8B.1 - Production HomeKit Integration Contract (Complete)
 
@@ -447,7 +451,13 @@ Production Homebridge remained unaffected throughout commissioning. The compiled
 
 Remote SmartSpeaker feedback can display incorrectly after reopening Apple Home remotely, including showing Not Playing while the Toniebox is physically playing.
 
-This behaviour was independently reproduced outside the Toniebox plugin, including standalone HAP-NodeJS implementations, and is reported in [HAP-NodeJS issue #1183](https://github.com/homebridge/hap-nodejs/issues/1183). The precise cause has not been established.
+This behaviour was independently reproduced outside the Toniebox plugin, including standalone HAP-NodeJS implementations, and was reported in [HAP-NodeJS issue #1183](https://github.com/homebridge/hap-nodejs/issues/1183).
+
+Subsequent native HAP-NodeJS diagnostics confirmed that all six characteristic reads during a reproduced remote presentation failure returned the correct Playing state to the Apple TV Home hub. No playback commands or simulated state transitions occurred during the captured diagnostic window.
+
+On 12 December 2026, the HAP-NodeJS maintainer confirmed that the correct characteristic value was being returned to the Home hub and concluded that the incorrect remote presentation occurs on Apple's side. The issue was closed, with further reporting through Apple's Feedback Assistant recommended.
+
+The precise cause within Apple's HomeKit implementation remains unknown.
 
 Remote Playback Switch operation was successfully commissioned and provides an alternative control surface.
 
@@ -476,6 +486,164 @@ No user-facing command enablement option or general installation release is intr
 [PR #22](https://github.com/mitch7391/homebridge-toniebox/pull/22) records the detailed implementation, commissioning investigations, qualification evidence and final acceptance.
 
 This completes Increment 8B.3. Broader HomeKit functionality, configuration and long-term reliability qualification remain outstanding.
+
+### ✅ Increment 8B.4A - Battery Presentation Research (Complete)
+
+The first stage of native Battery integration investigated how battery information could be presented alongside the existing SmartSpeaker and Playback Switch without introducing unnecessary accessories or changing the established accessory identity.
+
+An isolated presentation laboratory evaluated native HomeKit Battery service behaviour in Apple Home and Eve.
+
+The selected presentation retains the existing grouped SmartSpeaker and Playback Switch, with a dedicated Battery service explicitly linked to the Playback Switch when available.
+
+The laboratory confirmed that Apple Home can display battery percentage, charging information and low-battery warnings through this grouped presentation. Battery information is presented through the accessory's details and status rather than as an additional standalone accessory tile.
+
+When the Playback Switch is absent, Apple Home may not visibly expose the Battery service through the standalone SmartSpeaker presentation. This was accepted as a presentation limitation rather than a reason to introduce an artificial Switch or separate Battery accessory.
+
+The selected design preserves the existing accessory identity and provides the foundation for production Battery integration.
+
+### ✅ Increment 8B.4B - Battery Implementation Assessment (Complete)
+
+The second stage of Battery integration assessed the existing MQTT telemetry pipeline, device-state model, account coordinator and HomeKit presentation architecture.
+
+The assessment established that the existing battery telemetry pipeline could be reused without introducing additional MQTT subscriptions, cloud requests, polling, connections or a separate Battery state cache.
+
+The agreed implementation distinguishes between last-known battery percentage and authoritative current charging status:
+
+- Battery percentage is derived from valid device telemetry and rounded to a HomeKit-compatible integer.
+- Low-battery status is derived from the displayed percentage using an initial threshold of 20%.
+- Last-known battery percentage and its derived low-battery status may remain available during applicable transport interruptions or physical device outages.
+- Charging status requires qualifying live telemetry and current device, connection and inventory authority.
+- Retained or stale charging observations cannot independently establish current charging status.
+- Battery functionality remains independent of playback command enablement.
+
+The assessment also identified the need to preserve live-over-retained battery telemetry precedence and independently handle Battery characteristic availability and recovery.
+
+This established the implementation and regression-testing boundaries for Increment 8B.4C without introducing production source changes during the assessment.
+
+### ✅ Increment 8B.4C - Native Battery Service Implementation and Commissioning (Complete)
+
+Native Battery integration is now implemented and physically commissioned.
+
+The existing Toniebox accessory exposes a dedicated, read-only HomeKit Battery service containing BatteryLevel, ChargingState and StatusLowBattery. The service is linked to the grouped Playback Switch when playback commands are enabled and remains registered when playback commands are disabled.
+
+Existing accessory UUIDs, SmartSpeaker presentation, playback command authority and device routing safeguards are preserved.
+
+#### Battery telemetry and authority
+
+Battery percentage is validated as a finite value between 0% and 100%, inclusive, and rounded to the nearest integer for HomeKit presentation.
+
+Low-battery status is derived from the displayed battery percentage, with the warning activated at or below 20%. The threshold is an initial plugin policy and has not been independently established as identical to the Tonies app's own low-battery threshold.
+
+Last-known valid battery percentage and its derived low-battery status are retained during applicable device and transport outages while eligible accessory ownership remains established.
+
+Charging status is treated differently because a previously reported charging state does not establish whether the device is currently connected to a charger.
+
+Current charging authority requires qualifying live battery telemetry, current inventory authority, a connected MQTT session and suitable current-session online evidence. Retained snapshots, obsolete sessions and telemetry received without the required authority cannot establish or restore current charging status.
+
+Physical offline transitions, transport session changes and inventory authority loss invalidate current charging authority. Recovery requires new qualifying live telemetry rather than reusing stale charging evidence.
+
+Missing or invalid characteristic values are reported as unavailable rather than fabricated battery levels or charging states.
+
+Battery characteristic availability and recovery are handled independently, including recovery to the same previously reported value. Battery notification failures are isolated from sibling Battery characteristics, playback presentation and pending playback commands.
+
+#### Independent review and corrections
+
+The initial implementation underwent independent source-level review, followed by corrective Increment 8B.4C-R1.
+
+The corrective work addressed degraded inventory charging authority, isolated Battery characteristic notification failures from existing playback functionality, and strengthened same-value recovery regression coverage.
+
+All identified engineering, testing and evidence findings were closed before final acceptance.
+
+No additional polling, MQTT subscriptions, connections, command pathways, dependency changes or configuration options were introduced.
+
+#### Validation
+
+The final production implementation, qualified at commit `e8185f8`, passed:
+
+- **599 focused regression tests**.
+- **1,582 automated offline tests** overall, with no failures, cancellations, skips or TODOs.
+- **49 additional regression tests** relative to the accepted 1,533-test baseline.
+- TypeScript compilation, typechecking and ESLint with zero warnings.
+- Independent source and qualification evidence review.
+- [GitHub Actions validation](https://github.com/mitch7391/homebridge-toniebox/actions/runs/48977257930) across Node.js 22.x, 24.x and both minimum supported runtimes.
+- [Post-merge GitHub Actions validation](https://github.com/mitch7391/homebridge-toniebox/actions/runs/49046328237) across all four validation jobs.
+
+The regression coverage includes battery percentage validation, low-battery threshold boundaries, retained telemetry handling, charging authority loss and recovery, account inventory transitions, characteristic fault isolation and preservation of existing playback functionality.
+
+#### Physical commissioning
+
+Physical commissioning on 12–13 December 2026 used isolated Raspberry Pi Homebridge deployments with Node.js 24.22.2, Homebridge 2.4.0 and HAP-NodeJS 2.2.2.
+
+The commands-enabled configuration successfully demonstrated:
+
+- Upgrade of the existing paired Toniebox accessory without re-pairing.
+- Native Battery information in Apple Home.
+- Battery percentage agreement with the Tonies app.
+- Charging and discharging indications following physical charger connection and disconnection.
+- Natural low-battery warning activation at 20%.
+- Automatic low-battery warning clearance when the percentage increased above 20%.
+- Last-known battery information retention during physical offline operation and recovery after waking the Toniebox.
+- Existing SmartSpeaker and Playback Switch command and feedback functionality.
+
+Charging-state changes were observed to update almost immediately during physical charger transitions.
+
+The low-battery threshold was exercised naturally using the physical Toniebox rather than injected telemetry.
+
+A separate commands-disabled deployment used the unmodified production entry point. The existing SmartSpeaker remained functional, the optional Playback Switch was correctly absent, and the Battery service remained accessible in Eve. Connecting the charger produced the expected charging indication in Eve.
+
+Production Homebridge remained unaffected throughout commissioning.
+
+#### Known limitations and commissioning observations
+
+**Apple Home Battery presentation**
+
+Apple Home does not visibly expose Battery information through the standalone SmartSpeaker presentation when playback commands are disabled.
+
+The native Battery service remains present and functional, as independently observed through Eve. No artificial Switch or separate accessory is introduced solely to work around Apple's presentation behaviour.
+
+When playback commands are enabled, the grouped Playback Switch provides access to native Battery information in Apple Home.
+
+**Charging indication visibility**
+
+Apple Home occasionally omitted the charging indication during physical commissioning, although explicit charging and non-charging indications were both observed.
+
+The exact cause of the intermittent omission has not been established. The implementation intentionally distinguishes unavailable charging information from an authoritative non-charging state.
+
+Physical offline behaviour was accepted through maintainer observations rather than direct capture of offline HAP characteristic responses. Commands-disabled battery percentage parity and explicit discharging presentation were not separately recorded.
+
+**Intermittent Playback Switch presentation**
+
+An intermittent discrepancy was observed between the Playback Switch tile and its detailed control screen in Apple Home.
+
+The discrepancy could not be reproduced after restarting Apple Home, and subsequent physical playback regression testing passed.
+
+No implementation defect has been established for this observation.
+
+**Laboratory accessory recovery**
+
+An unexpected accessory recovery issue occurred when restoring the commands-enabled laboratory deployment for extended soak testing.
+
+Investigation identified that copying older pairing storage had regressed the HAP configuration version from 4 to 3, despite preserving the existing pairing credentials.
+
+Recovery was achieved by carrying forward the latest paired storage, allowing HAP to advance the configuration version naturally from 4 to 5.
+
+The existing SmartSpeaker, Playback Switch and Battery information recovered successfully without re-pairing, manual HAP storage modification or plugin implementation changes.
+
+This was resolved as a laboratory deployment procedure issue.
+
+#### Completion and production boundaries
+
+Battery telemetry remains read-only and is available independently of playback command enablement.
+
+Playback commands remain disabled by default in normal Homebridge construction, with no user-facing enablement option introduced.
+
+[PR #23](https://github.com/mitch7391/homebridge-toniebox/pull/23) records the detailed implementation, corrective review, validation, physical commissioning and laboratory recovery investigation.
+
+This completes Increment 8B.4.
+
+An isolated commands-enabled Raspberry Pi deployment remains active for extended soak testing during normal household use. Long-term reliability qualification remains ongoing and has not yet been established by the completed commissioning tests.
+
+Broader HomeKit functionality, configuration and general installation remain under development.
 
 ## Roadmap
 
@@ -508,13 +676,17 @@ Here's the current plan for development:
     - [x] **8B.3B:** Authorised command coordination and physical-state confirmation
     - [x] **8B.3B follow-up:** MQTT v5 playback message expiry safeguard
     - [x] **8B.3C:** Writable SmartSpeaker playback actions and Playback Switch
+  - [x] **8B.4:** Native Battery telemetry and HomeKit integration
+    - [x] **8B.4A:** Battery presentation research
+    - [x] **8B.4B:** Battery implementation assessment
+    - [x] **8B.4C:** Native Battery service implementation and commissioning
 - [ ] **Future:** Beta testing and refinement
 
-Increment 8B remains incomplete. Guarded native SmartSpeaker playback actions and the Playback Switch are implemented and physically commissioned, completing Increment 8B.3. Playback commands remain disabled by default in normal Homebridge construction.
+Increment 8B remains incomplete. Guarded native SmartSpeaker playback actions and the Playback Switch are implemented and physically commissioned, completing Increment 8B.3. Native Battery telemetry, charging status and low-battery presentation are implemented and physically commissioned, completing Increment 8B.4. Playback commands remain disabled by default in normal Homebridge construction.
 
-Remaining work includes battery telemetry, volume functionality, configurable Playback Switch presentation, investigation of variable playback-state reporting latency, plugin settings and configuration UI improvements.
+Remaining work includes volume functionality, configurable Playback Switch presentation, investigation of variable playback-state reporting latency, plugin settings and configuration UI improvements.
 
-Broader functionality and long-term reliability testing remain necessary before beta release. The roadmap is subject to change as development progresses.
+Broader functionality and long-term reliability testing remain necessary before beta release. Extended soak testing of the existing playback and Battery implementation is ongoing. The roadmap is subject to change as development progresses.
 
 ## How Will It Work?
 
@@ -522,7 +694,7 @@ One of the most exciting discoveries during the initial research was that Tonieb
 
 That gives us the opportunity to build something much more responsive and efficient.
 
-The broader planned integration combines the following. Guarded MQTT playback publishing and authorised command coordination are now connected to HomeKit playback controls through a trusted internal opt-in. Playback commands remain disabled by default, and settings writes are not yet implemented:
+The broader planned integration combines the following. Guarded MQTT playback publishing and authorised command coordination are now connected to HomeKit playback controls through a trusted internal opt-in. Native Battery information is also presented using the existing MQTT telemetry pipeline. Playback commands remain disabled by default, and settings writes are not yet implemented:
 
 - **MQTT** for live device state and commands.
 - **REST / GraphQL** for discovering devices, retrieving metadata and changing persistent settings.
@@ -549,7 +721,7 @@ The project currently declares support for the following environments:
 
 Node.js 24 is recommended for development. Node.js 22.13.0 or newer is needed for the current ESLint development tooling.
 
-The backend, read-only SmartSpeaker and guarded playback controls have been physically commissioned with a real Toniebox 2 in isolated Raspberry Pi environments using Homebridge 2.4.0 and HAP-NodeJS 2.2.2. Playback-control commissioning required explicit trusted command enablement.
+The backend, read-only SmartSpeaker, guarded playback controls and native Battery service have been physically commissioned with a real Toniebox 2 in isolated Raspberry Pi environments using Homebridge 2.4.0 and HAP-NodeJS 2.2.2. Playback-control commissioning required explicit trusted command enablement. Battery functionality was commissioned with playback commands both enabled and disabled.
 
 General installation compatibility, broader HomeKit functionality and long-term unattended reliability remain under development. This does not expand the declared compatibility ranges or establish physical validation across every supported Homebridge version.
 
@@ -573,7 +745,7 @@ Automated GitHub Actions workflows validate the project across Node.js 22 and 24
 
 Automated tests run offline using synthetic data, controlled fixtures and mocked Homebridge interfaces. No Toniebox hardware, Tonies account or live MQTT connection is required to execute the test suite.
 
-Separate manual commissioning validated the backend against a real Toniebox 2 and Tonies Cloud in Increment 7A, followed by read-only SmartSpeaker presentation in Increment 8B.2 and guarded playback controls in Increment 8B.3C. These results should not be confused with the automated GitHub Actions tests.
+Separate manual commissioning validated the backend against a real Toniebox 2 and Tonies Cloud in Increment 7A, followed by read-only SmartSpeaker presentation in Increment 8B.2, guarded playback controls in Increment 8B.3C and native Battery integration in Increment 8B.4C. These results should not be confused with the automated GitHub Actions tests.
 
 ### Technical Documentation
 
