@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { parseMessage } from '../dist/toniebox/parseMessage.js';
 import {
-  applyMessage, createDeviceState, playbackActivity, playbackPositionMs, sleepRemainingMs, snapshotFreshness,
+  applyMessage, createDeviceState, volumeAuthority, playbackActivity, playbackPositionMs, sleepRemainingMs, snapshotFreshness,
 } from '../dist/toniebox/state.js';
 
 const connected = { status: 'connected', session: 1 };
@@ -484,4 +484,132 @@ test('non-current inventory allows a live battery snapshot but never current cha
   assert.equal(update.state.batteryChargingSession, undefined);
   assert.equal(playbackActivity(update.state, connected), 'playing');
   assert.equal(applyMessage(update.state, parsed, delivery, connected, true).state.batteryChargingSession, 1);
+});
+
+const loudspeaker = { speaker: { output: true }, connected: [] };
+const pair = { level: 9, hardwarePercentage: 71 };
+const output = (state, value = loudspeaker, meta) => receive(state, 'metrics/headphones', value, meta).state;
+const authority = state => volumeAuthority(state, connected);
+
+test('C1 retained speaker context admits no pair and requires no previous Volume', () => {
+  const empty = createDeviceState(identity);
+  assert.equal(authority(empty).speaker, false);
+  assert.equal(authority(online(empty)).speaker, false);
+  const retained = { retained: true };
+  for (const state of [online(output(empty, loudspeaker, retained), retained), output(online(empty, retained), loudspeaker, retained)]) {
+    assert.equal(authority(state).speaker, true);
+    assert.equal(authority(state).percentage, undefined);
+    const reading = receive(state, 'volume/state', pair, retained).state;
+    assert.equal(authority(reading).percentage, 71);
+    assert.equal(authority(reading).livePairOrder, undefined);
+  }
+});
+
+test('C1 nonstandard fractional actual percentages and partial replacements never borrow omitted fields', () => {
+  let s = output(online());
+  for (const value of [pair, { hardwarePercentage: 19.375 }, { level: 6 }, { hardwarePercentage: 0 }]) {
+    s = receive(s, 'volume/state', value).state;
+    assert.deepEqual(s.topics['volume/state'].value, value);
+    assert.equal(authority(s).percentage, value.hardwarePercentage);
+    assert.equal(authority(s).livePairOrder, value === pair ? s.volume.order : undefined);
+    assert.equal(authority(s).speaker, true);
+  }
+});
+
+test('C1 output must jointly prove speaker and empty headphone list', () => {
+  let s = receive(output(online()), 'volume/state', pair).state;
+  for (const value of [{ connected: [] }, { speaker: { output: true } }, { ...loudspeaker, connected: [{}] },
+    { speaker: { output: false }, connected: [] }]) {
+    s = output(s, value);
+    assert.equal(authority(s).speaker, false);
+    assert.equal(authority(s).livePairOrder, undefined);
+  }
+  assert.equal(authority(output(s)).livePairOrder, undefined);
+});
+
+test('C1 retained history loses to live output and Volume only in the same session', () => {
+  const s = receive(output(online()), 'volume/state', pair).state;
+  for (const [topic, value] of [['metrics/headphones', { connected: [{}] }], ['volume/state', { level: 1 }]]) {
+    const old = receive(s, topic, value, { retained: true });
+    assert.equal(old.accepted, false); assert.equal(old.state, s);
+    const next = receive(s, topic, value, { session: 2, retained: true }, { status: 'connected', session: 2 });
+    assert.equal(next.accepted, true); assert.equal(next.state.volume.pair, undefined);
+    assert.equal(next.state.volume.online, undefined);
+  }
+});
+
+test('C1 duplicate delivery cannot grant, renew or replace evidence, including shared connected reports', () => {
+  const dup = { duplicate: true };
+  const startup = online(createDeviceState(identity), dup);
+  assert.equal(authority(output(startup)).online, false);
+  assert.equal(authority(output(online(), loudspeaker, dup)).speaker, false);
+  const valid = receive(output(online()), 'volume/state', pair).state;
+  for (const [topic, value] of [['volume/state', pair], ['metrics/headphones', loudspeaker], ['online-state', { onlineState: 'connected' }]]) {
+    const repeated = receive(valid, topic, value, { ...dup, receivedAtMs: 1 }).state;
+    assert.deepEqual(repeated.volume, valid.volume);
+    assert.equal(authority(repeated).livePairOrder, valid.volume.pair);
+  }
+  const changed = receive(valid, 'volume/state', { level: 1 }, dup).state;
+  assert.equal(changed.volume.duplicate, 'volume/state');
+  assert.equal(authority(changed).livePairOrder, undefined);
+  assert.equal(authority(changed).percentage, undefined);
+  assert.deepEqual(changed.topics['volume/state'], valid.topics['volume/state']);
+  assert.equal(authority(output(valid, { connected: [{}] }, dup)).speaker, false);
+  const playback = receive(startup, 'playback/state', playing, dup).state;
+  assert.equal(playbackActivity(playback, connected), 'playing');
+  assert.equal(receive(playback, 'metrics/battery', { status: 'charging' }, dup).state.batteryChargingSession, 1);
+});
+
+test('C1 shutdown accepts post-barrier live output before connected and rejects provisional reuse', () => {
+  const offline = s => receive(s, 'online-state', { onlineState: 'offline' }).state;
+  const down = offline(receive(output(online()), 'volume/state', pair).state);
+  assert.equal(down.volume.shutdown, true);
+  assert.equal(authority(down).percentage, undefined);
+  assert.equal(authority(down).livePairOrder, undefined);
+  const provisional = output(down);
+  assert.equal(authority(provisional).speaker, false);
+  assert.equal(authority(online(provisional, { duplicate: true })).speaker, false);
+  assert.equal(authority(online(provisional)).speaker, true);
+  for (const blocked of [offline(provisional), output(provisional, { connected: [{}] }), output(down, loudspeaker, { duplicate: true })]) {
+    assert.equal(authority(online(blocked)).speaker, false);
+    assert.equal(online(blocked).volume.shutdown, true);
+  }
+});
+
+test('C1 eligible pair order follows receipt order rather than timestamps or later online context', () => {
+  const early = receive(createDeviceState(identity), 'volume/state', pair).state;
+  const ready = output(online(early));
+  assert.equal(authority(ready).livePairOrder, undefined);
+  const fresh = receive(ready, 'volume/state', pair, { receivedAtMs: 0 }).state;
+  assert.ok(authority(fresh).livePairOrder > ready.volume.order);
+  assert.equal(authority(online(fresh)).livePairOrder, fresh.volume.order);
+});
+
+test('R1 duplicate offline preserves only same-session provisional output and updates shared receipts', () => {
+  const offline = { onlineState: 'offline' };
+  const down = receive(online(), 'online-state', offline).state;
+  const provisional = output(down);
+  const dup = { duplicate: true, receivedAtMs: 123 };
+  const repeated = receive(provisional, 'online-state', offline, dup).state;
+  assert.deepEqual(repeated.volume, provisional.volume);
+  assert.equal(repeated.topics['online-state'].receivedAtMs, 123);
+  assert.equal(repeated.topics['online-state'].duplicate, true);
+  assert.equal(repeated.playbackNeedsLiveUpdate, true);
+  assert.equal(authority(online(repeated)).speaker, true);
+  const fresh = receive(provisional, 'online-state', offline).state;
+  assert.equal(authority(online(fresh)).speaker, false);
+  assert.ok(fresh.volume.invalidatedAt > provisional.volume.order);
+  const live = receive(output(active()), 'metrics/battery', { status: 'charging' }).state;
+  assert.equal(live.batteryChargingSession, 1);
+  const contradictory = receive(live, 'online-state', offline, dup).state;
+  assert.equal(contradictory.volume.shutdown, true);
+  assert.equal(contradictory.batteryChargingSession, undefined);
+  assert.equal(contradictory.playbackNeedsLiveUpdate, true);
+  assert.equal(authority(online(contradictory)).speaker, false);
+  assert.equal(authority(online(provisional, dup)).speaker, false);
+  assert.equal(authority(online(output(down, loudspeaker, dup))).speaker, false);
+  const next = { status: 'connected', session: 2 };
+  const newOutput = receive(provisional, 'metrics/headphones', loudspeaker, { session: 2 }, next).state;
+  const other = receive(newOutput, 'online-state', offline, { ...dup, session: 2 }, next).state;
+  assert.equal(other.volume.output, undefined);
 });

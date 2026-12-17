@@ -496,6 +496,16 @@ test('runtime forwards coalesced battery authority changes from the real coordin
   assert.equal(snapshots.at(-1).state.topics['metrics/battery'].value.percent, 64);
   send('metrics/battery', { percent: 64, status: 'charging' }); await drain();
   assert.equal(snapshots.at(-1).state.batteryChargingSession, 1);
+  send('metrics/headphones', { speaker: { output: true }, connected: [] });
+  send('volume/state', { level: 4, hardwarePercentage: 22 }); await drain();
+  assert.ok(snapshots.at(-1).volume.livePairOrder);
+  const prior = snapshots.length;
+  send('volume/state', {}); send('metrics/headphones', {}); await drain();
+  assert.equal(snapshots.length, prior + 1);
+  assert.equal(snapshots.at(-1).volume.livePairOrder, undefined);
+  assert.equal(snapshots.at(-1).volume.speaker, false);
+  assert.equal(snapshots.at(-1).state.topics['volume/state'].value.hardwarePercentage, 22);
+  assert.equal(snapshots.at(-1).state.batteryChargingSession, 1);
   const installed = lifecycle;
   degraded = true; await coordinator.discover(); await drain();
   assert.equal(coordinator.getProductionInventory().authority, 'last-known');

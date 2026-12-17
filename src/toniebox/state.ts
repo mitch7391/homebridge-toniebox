@@ -1,4 +1,4 @@
-import type { Delivery, DeviceIdentity, DeviceState, ParseResult, StateUpdate, TopicSnapshot, TransportContext } from './types.js';
+import type { Delivery, DeviceIdentity, DeviceState, ParseResult, StateUpdate, TopicSnapshot, TransportContext, VolumeEvidence } from './types.js';
 
 export function createDeviceState(identity: DeviceIdentity & { readonly macAddress: string }): DeviceState {
   return {
@@ -9,6 +9,7 @@ export function createDeviceState(identity: DeviceIdentity & { readonly macAddre
     },
     topics: {},
     playbackNeedsLiveUpdate: true,
+    volume: { session: 0, order: 0, shutdown: false },
   };
 }
 
@@ -31,21 +32,104 @@ export function invalidateCharging(state: DeviceState): DeviceState {
   return state.batteryChargingSession === undefined ? state : { ...state, batteryChargingSession: undefined };
 }
 
-/** Delivery order applies, except retained online/playback/battery history cannot supersede same-session live evidence. */
+/** Session and inventory loss retire positive evidence even if delivery timestamps coincide. */
+export function retireVolume(state: DeviceState, session: number, shutdown = state.volume.shutdown): DeviceState {
+  const v = state.volume;
+  if (v.session === session && shutdown === v.shutdown && !v.online && !v.output && !v.percentage && !v.readingInvalid) {
+    return state;
+  }
+  const order = v.order + 1;
+  return { ...state, volume: { session, order, shutdown, invalidatedAt: order } };
+}
+
+type VolumeTopic = NonNullable<VolumeEvidence['duplicate']>;
+
+export function invalidateVolume(state: DeviceState, topic: VolumeTopic, duplicate = false): DeviceState {
+  const v = state.volume;
+  const reading = topic === 'volume/state';
+  // A future absolute command can be pending without any preceding measurement.
+  const affected = reading ? v.percentage || (v.online && v.output) : v.output;
+  if (!duplicate && !affected) {
+    return state;
+  }
+  return { ...state, volume: {
+    ...v, order: v.order + 1, invalidatedAt: v.order + 1, pair: undefined, duplicate: duplicate ? topic : undefined,
+    ...(reading ? { percentage: undefined, readingInvalid: true } : { output: undefined }),
+  } };
+}
+
+/** These markers identify qualifying observations, never a nominal target or a grant. */
+function observeVolume(v: VolumeEvidence, message: Extract<ParseResult, { kind: 'parsed' }>['message'],
+  delivery: Delivery, current: boolean): VolumeEvidence {
+  const { topic, value } = message;
+  if (topic !== 'online-state' && topic !== 'metrics/headphones' && topic !== 'volume/state') {
+    return v;
+  }
+  const order = v.order + 1;
+  const next = { ...v, order, duplicate: undefined };
+  if (topic === 'online-state') {
+    if (value.onlineState !== 'connected') {
+      const offline = value.onlineState === 'offline' || value.onlineState === 'disconnected';
+      return { session: v.session, order, invalidatedAt: order, shutdown: offline || v.shutdown, duplicate: delivery.duplicate ? topic : undefined };
+    }
+    if (delivery.duplicate) {
+      return v.online ? v : { ...next, duplicate: topic };
+    }
+    if (!current) {
+      return v;
+    }
+    // A provisional output marker behind a shutdown barrier can only be live and post-barrier.
+    return { ...next, online: order, shutdown: v.shutdown && !v.output };
+  }
+  if (!current) {
+    return v;
+  }
+  if (topic === 'metrics/headphones') {
+    if (value.speakerOutput !== true || value.connectedCount !== 0 || (v.shutdown && delivery.retained)) {
+      return { ...next, invalidatedAt: order, output: undefined, pair: undefined };
+    }
+    return { ...next, output: order, shutdown: v.shutdown && !v.online };
+  }
+  const percentage = value.hardwarePercentage === undefined ? undefined : order;
+  const pair = percentage && value.level !== undefined && !delivery.retained && v.online && v.output && !v.shutdown
+    ? order : undefined;
+  // An absolute operation need not have a previous pair. Keep the event across later complete feedback.
+  const partial = value.level === undefined || percentage === undefined;
+  const invalidates = (v.pair && !pair) || (partial && !delivery.retained && v.online && v.output && !v.shutdown);
+  return { ...next, percentage, pair, readingInvalid: false,
+    invalidatedAt: invalidates ? order : v.invalidatedAt };
+}
+
+export function volumeAuthority(state: DeviceState, transport: TransportContext) {
+  const v = state.volume;
+  const online = transport.status === 'connected' && v.session === transport.session && v.online !== undefined;
+  const speaker = online && v.output !== undefined && !v.shutdown;
+  return {
+    online, speaker,
+    percentage: online && v.percentage ? state.topics['volume/state']?.value.hardwarePercentage : undefined,
+    // Suppression additionally needs an exact target match. Confirmation needs a post-invocation order and PUBACK.
+    livePairOrder: speaker ? v.pair : undefined,
+  };
+}
+
+/** Live evidence outranks historical snapshots within the same session. */
 export function applyMessage(
   state: DeviceState,
   result: ParseResult,
   delivery: Delivery,
   transport: TransportContext,
   inventoryCurrent = true,
+  volumeCurrent = inventoryCurrent,
 ): StateUpdate {
   const unchanged = { state, accepted: false, changed: false };
   if (result.kind !== 'parsed' || transport.status !== 'connected'
     || !Number.isSafeInteger(delivery.session) || delivery.session < 0 || delivery.session !== transport.session
-    || !Number.isSafeInteger(delivery.receivedAtMs) || delivery.receivedAtMs < 0 || typeof delivery.retained !== 'boolean') {
+    || !Number.isSafeInteger(delivery.receivedAtMs) || delivery.receivedAtMs < 0 || typeof delivery.retained !== 'boolean'
+    || (delivery.duplicate !== undefined && typeof delivery.duplicate !== 'boolean')) {
     return unchanged;
   }
-  const metadata = { receivedAtMs: delivery.receivedAtMs, retained: delivery.retained, session: delivery.session };
+  const metadata = { receivedAtMs: delivery.receivedAtMs, retained: delivery.retained, session: delivery.session,
+    ...(delivery.duplicate && result.message.topic === 'online-state' ? { duplicate: true } : {}) };
   const message = result.message;
   if (message.macAddress !== state.identity.macAddress) {
     return unchanged;
@@ -59,12 +143,26 @@ export function applyMessage(
   }
 
   const previous = state.topics[message.topic];
-  // Once online, playback or battery state is observed live, retained history cannot supersede it in
-  // this session. Receipt time cannot establish when the retained value was published.
-  if ((message.topic === 'online-state' || message.topic === 'playback/state' || message.topic === 'metrics/battery') && delivery.retained
+  const volumeTopic = message.topic === 'volume/state' || message.topic === 'metrics/headphones';
+  if ((volumeTopic || message.topic === 'online-state' || message.topic === 'playback/state' || message.topic === 'metrics/battery') && delivery.retained
     && previous?.session === delivery.session && !previous.retained) {
     return unchanged;
   }
+  const current = state.volume.session === delivery.session ? state : retireVolume(state, delivery.session);
+  if (volumeTopic && delivery.duplicate) {
+    if (previous?.session === delivery.session && sameValue(previous.value, message.value)) {
+      // Preserve the receipt contract without relabelling retained data as live or advancing evidence.
+      const receipt = { ...previous, duplicate: true, receivedAtMs: delivery.receivedAtMs };
+      return { accepted: true, changed: false, state: { ...current, topics: { ...current.topics, [message.topic]: receipt } } };
+    }
+    // A possible retransmission cannot replace telemetry or confer fresh evidence.
+    return { ...unchanged, state: invalidateVolume(current, message.topic, true) };
+  }
+  // Semantic repeat only. Keep shared receipts and the independent Playback and Battery barriers below.
+  const repeatedOffline = message.topic === 'online-state' && delivery.duplicate
+    && (message.value.onlineState === 'offline' || message.value.onlineState === 'disconnected')
+    && previous?.session === delivery.session && sameValue(previous.value, message.value);
+  const volume = repeatedOffline ? current.volume : observeVolume(current.volume, message, delivery, volumeCurrent);
   let batteryChargingSession = state.batteryChargingSession;
   if (message.topic === 'online-state' && message.value.onlineState !== 'connected') {
     batteryChargingSession = undefined;
@@ -88,6 +186,7 @@ export function applyMessage(
     changed: !sameValue(previous?.value, message.value),
     state: {
       ...state,
+      volume,
       playbackNeedsLiveUpdate,
       batteryChargingSession,
       topics: { ...state.topics, [message.topic]: { ...metadata, value: { ...message.value } } },

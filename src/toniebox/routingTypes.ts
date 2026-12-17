@@ -67,6 +67,8 @@ export interface RouteApproval {
   /** An empty production plan is valid policy output, never a reason to construct a 5B lifecycle. */
   readonly production?: ApprovedRoutePlan;
   /** One explicitly authorised device per experimental connection; never mixed with production. */
+  /** References into this approval's frozen production plan, never a transport permission. */
+  readonly volumeEligible?: readonly ApprovedDeviceRoute[];
   readonly experimental: readonly ApprovedRoutePlan[];
   readonly observations: readonly DiscoveredObservation[];
   readonly excluded: readonly ExcludedObservation[];
@@ -85,4 +87,27 @@ export interface ReconcileInput {
   /** Undefined means the owner has revoked account authority. */
   readonly context?: symbol;
   readonly policy?: CompatibilityPolicy;
+}
+
+/** Internal qualification, independent of feature advertisements and physical permissions. */
+export interface VolumeCapability {
+  readonly product: 'tb2';
+  readonly generation: 'tng';
+  readonly family: 'toniebox-2';
+  readonly protocol: 'ici-seven-state-topics';
+  readonly profile: 'normal-speaker';
+}
+
+export type VolumeLevel = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
+
+/** Future trusted grant. No grant is constructed or delivered to transport by the observation layer. */
+export interface VolumeGrant {
+  readonly context: symbol;
+  readonly ownerGeneration: number;
+  readonly accountUuid: string;
+  readonly householdId: string;
+  readonly routeId: string;
+  readonly macAddress: string;
+  readonly capability: VolumeCapability;
+  readonly levels: readonly [VolumeLevel, ...VolumeLevel[]];
 }
