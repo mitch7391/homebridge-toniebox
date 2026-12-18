@@ -2,7 +2,7 @@ import type { DiscoveryDiagnostics } from './discoveryTypes.js';
 import type { DiscoveredObservation, DiscoveryRunResult, DiscoverySnapshot } from './discoveryRunnerTypes.js';
 import type {
   ApprovedDeviceRoute, ApprovedRoutePlan, CompatibilityAssessment, CompatibilityPolicy, CompatibilityRule,
-  ExcludedObservation, ReconcileInput, Reconciliation, RouteApproval, RoutingAuthority,
+  ExcludedObservation, ReconcileInput, Reconciliation, RouteApproval, RoutingAuthority, VolumeCapability,
 } from './routingTypes.js';
 import type { DeviceIdentity, Topic } from './types.js';
 
@@ -205,6 +205,24 @@ export function validRoutePlan(value: ApprovedRoutePlan): boolean {
   return size <= 65536;
 }
 
+const normalSpeaker: VolumeCapability = Object.freeze({
+  product: 'tb2', generation: 'tng', family: 'toniebox-2', protocol: 'ici-seven-state-topics', profile: 'normal-speaker',
+});
+
+/** Only project the original assessment. No fallback policy or retained plan can requalify a route. */
+export function volumeCapabilities(approval: RouteApproval): Map<string, VolumeCapability> {
+  const result = new Map<string, VolumeCapability>();
+  const plan = approval.production;
+  if (approval.authority === 'sufficient' && plan?.lane === 'production' && validRoutePlan(plan)) {
+    for (const route of approval.volumeEligible ?? []) {
+      if (plan.routes.includes(route)) {
+        result.set(route.routeId, normalSpeaker);
+      }
+    }
+  }
+  return result;
+}
+
 function approve(analysis: Analysis, context: symbol, policy?: CompatibilityPolicy): RouteApproval {
   const { snapshot, observations, excluded } = analysis;
   let authority: RoutingAuthority = analysis.invalid ? 'invalid-evidence' : analysis.complete ? 'sufficient' : 'insufficient';
@@ -212,6 +230,7 @@ function approve(analysis: Analysis, context: symbol, policy?: CompatibilityPoli
     authority = 'account-unverified';
   }
   const production: ApprovedDeviceRoute[] = [];
+  const speakers = new Set<string>();
   const experiments: ApprovedDeviceRoute[] = [];
   for (const observation of observations) {
     if (excluded.some(e => e.observation === observation)) {
@@ -238,6 +257,11 @@ function approve(analysis: Analysis, context: symbol, policy?: CompatibilityPoli
         identity: { ...d, macAddress: normal },
       };
       (assessment.kind === 'experimental' ? experiments : production).push(route);
+      if (d.product === normalSpeaker.product && d.generation === normalSpeaker.generation
+        && assessment.family === normalSpeaker.family && assessment.kind === 'provisional' && assessment.evidenceScope === 'reference-device'
+        && assessment.evidencedStateTopics.includes('metrics/headphones') && assessment.evidencedStateTopics.includes('volume/state')) {
+        speakers.add(d.id);
+      }
     }
   }
   let approved: ApprovedRoutePlan | undefined;
@@ -254,7 +278,9 @@ function approve(analysis: Analysis, context: symbol, policy?: CompatibilityPoli
     authority = 'insufficient';
   }
   return {
-    authority, ...(approved ? { production: approved } : {}), experimental, observations, excluded,
+    authority, ...(approved ? {
+      production: approved, volumeEligible: Object.freeze(approved.routes.filter(route => speakers.has(route.routeId))),
+    } : {}), experimental, observations, excluded,
     diagnostics: {
       authority, observed: observations.length, excluded: excluded.length, conflicts: analysis.ids.size,
       production: approved?.routes.length ?? 0, experimental: experimental.length,

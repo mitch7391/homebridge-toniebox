@@ -4,7 +4,7 @@ import { after, afterEach, before, beforeEach, mock, test } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
 const { AbortController, Response, structuredClone } = globalThis;
-let approveRoutes, reconcileRoutes, assessCompatibility, validRoutePlan;
+let volumeCapabilities, approveRoutes, reconcileRoutes, assessCompatibility, validRoutePlan;
 let forbidden = 0, perTest = 0;
 before(async () => {
   const deny = () => {
@@ -14,7 +14,7 @@ before(async () => {
   mock.method(net.Socket.prototype, 'connect', deny);
   mock.method(globalThis, 'setTimeout', deny);
   mock.method(globalThis, 'setInterval', deny);
-  ({ approveRoutes, reconcileRoutes, assessCompatibility, validRoutePlan } = await import('../dist/toniebox/routingPolicy.js'));
+  ({ volumeCapabilities, approveRoutes, reconcileRoutes, assessCompatibility, validRoutePlan } = await import('../dist/toniebox/routingPolicy.js'));
 });
 beforeEach(() => {
   perTest = 0;
@@ -723,4 +723,51 @@ test('partial or failed oversized membership cannot establish absence or authori
     assert.equal(decision.action, 'retain');
     assert.deepEqual(decision.plan, prior);
   }
+});
+
+test('C1 exact reference profile establishes immutable compatibility without level permissions', () => {
+  const cap = volumeCapabilities(approveRoutes(discovery(), context)).get('SYNTHETIC_BOX_A');
+  assert.deepEqual(cap, { product: 'tb2', generation: 'tng', family: 'toniebox-2', protocol: 'ici-seven-state-topics', profile: 'normal-speaker' });
+  assert.ok(Object.isFrozen(cap));
+  assert.equal(cap.levels, undefined);
+});
+
+test('C1 unsupported, missing, conflicting, incomplete and retained evidence cannot qualify Volume', () => {
+  for (const patch of [{ product: 'other' }, { generation: 'other' }, { generation: undefined }, { product: undefined }, { features: [] }]) {
+    assert.equal(volumeCapabilities(approveRoutes(discovery([observation(undefined, patch)]), context)).size, 0);
+  }
+  const conflict = discovery([observation(), observation()]);
+  for (const run of [conflict, partial(), temporary]) {
+    assert.equal(volumeCapabilities(approveRoutes(run, context)).size, 0);
+  }
+  const missing = discovery([observation(undefined, { product: undefined })]);
+  assert.equal(reconcile(approved(), missing).authority, 'last-known');
+  assert.equal(volumeCapabilities(approveRoutes(missing, context)).size, 0);
+});
+
+test('C1 Playback-capable route with supplied state-topic policy alone cannot authorise Volume', () => {
+  const policy = { rules: [rule({ product: 'tb2', generation: 'tng', family: 'toniebox-2', decision: 'validated',
+    protocol: 'ici-seven-state-topics' })] };
+  const approval = approveRoutes(discovery(), context, policy);
+  assert.equal(approval.production.routes.length, 1);
+  assert.equal(volumeCapabilities(approval, policy).size, 0);
+});
+
+test('R1 Volume uses the original approval policy even when reassessment arguments are omitted or mismatched', () => {
+  const supplied = rule({ product: 'tb2', generation: 'tng', family: 'toniebox-2',
+    decision: 'validated', protocol: 'ici-seven-state-topics' });
+  const policy = { rules: [supplied] };
+  const fresh = approveRoutes(discovery(), context);
+  const restricted = approveRoutes(discovery(), context, policy);
+  assert.equal(restricted.production.routes.length, 1);
+  policy.rules.length = 0;
+  assert.equal(volumeCapabilities(restricted).size, 0);
+  assert.equal(volumeCapabilities(restricted, { rules: [] }).size, 0);
+  for (const rules of [[supplied, supplied], [{ ...supplied, decision: 'unsupported' }]]) {
+    const denied = approveRoutes(discovery(), context, { rules });
+    assert.equal(volumeCapabilities(denied).size, 0);
+  }
+  const copy = volumeCapabilities(fresh);
+  copy.clear();
+  assert.equal(volumeCapabilities(fresh).get('SYNTHETIC_BOX_A').profile, 'normal-speaker');
 });

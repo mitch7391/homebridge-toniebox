@@ -1690,3 +1690,268 @@ for (const mode of ['revoke', 'replace', 'stop']) {
     }
   });
 }
+
+const c1Speaker = { speaker: { output: true }, connected: [] };
+function c1Context(f, lane = f.lifecycles.at(-1), id = 'SYNTHETIC_A', retained = true) {
+  batteryMessage(f, 'online-state', { onlineState: 'connected' }, { retained }, lane, id);
+  batteryMessage(f, 'metrics/headphones', c1Speaker, { retained }, lane, id);
+}
+const c1Device = f => f.c.getDevice('SYNTHETIC_A');
+const c1Offline = f => batteryMessage(f, 'online-state', { onlineState: 'offline' }, {}, f.lifecycles.at(-1));
+
+test('C1 synchronous sibling replacement transfers only applicable shutdown before buffered observations', async () => {
+  const lanes = [];
+  const f = fixture({ options: { lifecycleFactory: options => {
+    const lane = { options, start() {
+      options.onStatus({ phase: 'ready', connected: true, session: 1 });
+      for (const route of options.routes) {
+        c1Context(f, lane, route.routeId);
+      }
+    }, stop() {}, getStatus: () => ({ phase: 'idle', connected: false }) };
+    lanes.push(lane); return lane;
+  } } });
+  await f.begin();
+  assert.equal(c1Device(f).volume.speaker, true);
+  const owner = c1Device(f).volume.ownerGeneration;
+  batteryMessage(f, 'online-state', { onlineState: 'offline' }, {}, lanes[0]);
+  f.boxes.push(box('SYNTHETIC_B')); await f.c.discover();
+  assert.notEqual(c1Device(f).volume.ownerGeneration, owner);
+  assert.equal(c1Device(f).volume.speaker, false);
+  assert.equal(f.c.getDevice('SYNTHETIC_B').volume.speaker, true);
+  c1Context(f, lanes[0], 'SYNTHETIC_A', false);
+  assert.equal(c1Device(f).state.volume.shutdown, true);
+  batteryMessage(f, 'metrics/headphones', c1Speaker, {}, lanes[1]);
+  assert.equal(c1Device(f).volume.speaker, true);
+  f.boxes = [box()]; await f.c.discover();
+  assert.equal(c1Device(f).volume.speaker, true);
+  assert.equal(c1Device(f).state.volume.shutdown, false);
+});
+
+test('C1 withdrawal on missing current model preserves route, negative evidence and blocks retained restoration', async () => {
+  const f = productionFixture(); await f.begin();
+  c1Context(f); c1Offline(f);
+  f.boxes = [box(undefined, { generation: undefined })]; await f.c.discover();
+  assert.equal(f.c.getProductionInventory().authority, 'last-known');
+  assert.equal(f.c.getVolumeCapability('SYNTHETIC_A'), undefined);
+  c1Context(f, f.lifecycles[0], 'SYNTHETIC_A', false);
+  assert.equal(c1Device(f).volume.speaker, false);
+  f.boxes = [box()]; await f.c.discover();
+  assert.equal(f.c.getVolumeCapability('SYNTHETIC_A').profile, 'normal-speaker');
+  assert.equal(c1Device(f).volume.online, false);
+  assert.equal(f.lifecycles.length, 1);
+  f.lifecycles[0].options.onStatus({ phase: 'ready', connected: true, session: 2 });
+  for (const [topic, value] of [['online-state', { onlineState: 'connected' }], ['metrics/headphones', c1Speaker]]) {
+    batteryMessage(f, topic, value, { session: 2, retained: true });
+  }
+  assert.equal(c1Device(f).volume.speaker, false);
+  batteryMessage(f, 'metrics/headphones', c1Speaker, { session: 2 });
+  assert.equal(c1Device(f).volume.speaker, true);
+});
+
+test('C1 temporary inventory loss retires positive evidence without new listeners or automatic restoration', async () => {
+  const f = productionFixture(); await f.begin(); c1Context(f);
+  assert.equal(c1Device(f).volume.speaker, true);
+  f.accountResult = { ok: false, error: { kind: 'invalid-response' } };
+  await f.c.discover(); assert.equal(c1Device(f).volume.speaker, false);
+  f.accountResult = undefined; await f.c.discover();
+  assert.equal(c1Device(f).volume.speaker, false);
+  assert.equal(f.lifecycles.length, 1); c1Context(f);
+  assert.equal(c1Device(f).volume.speaker, true);
+  const prior = c1Device(f);
+  f.boxes.push(box('SYNTHETIC_B')); await f.c.discover();
+  assert.notEqual(c1Device(f).volume.ownerGeneration, prior.volume.ownerGeneration);
+  assert.equal(c1Device(f).volume.speaker, false);
+});
+
+for (const mode of ['removal', 'replacement', 'account']) {
+  test('C1 negative authority retires on ' + mode, async () => {
+    const f = productionFixture(); await f.begin(); c1Offline(f);
+    assert.equal(c1Device(f).state.volume.shutdown, true);
+    if (mode === 'removal') {
+      f.boxes = []; await f.c.discover(); assert.equal(c1Device(f), undefined);
+      f.boxes = [box()]; await f.c.discover();
+    } else if (mode === 'replacement') {
+      f.boxes = [box(undefined, { macAddress: 'OTHER_MAC' })]; await f.c.discover();
+    } else {
+      f.c.setCredentials({ ...credentials, username: 'REPLACEMENT' });
+      f.account = { id: 'OTHER_ACCOUNT', identitySource: 'uuid' };
+      f.advance(30000); f.c.start(); await f.c.discover();
+    }
+    assert.equal(c1Device(f).state.volume.shutdown, false);
+    assert.equal(c1Device(f).volume.speaker, false);
+    assert.deepEqual(c1Device(f).state.topics, {});
+  });
+}
+
+test('C1 current compatibility withdrawal reaches observers on the same slot without granting Volume', async () => {
+  const f = productionFixture({ enablePlaybackCommands: true }); await f.begin(); c1Context(f); await drain();
+  const current = f.lifecycles[0];
+  assert.deepEqual(current.options.playbackRouteIds, ['SYNTHETIC_A']);
+  assert.equal(current.options.volumeRouteIds, undefined);
+  assert.equal(f.c.requestVolume, undefined);
+  assert.equal(c1Device(f).volume.speaker, true);
+  f.changes.length = 0;
+  f.c.setPolicy({ rules: [{ product: 'tb2', generation: 'tng', family: 'toniebox-2', decision: 'validated',
+    protocol: 'ici-seven-state-topics', evidence: 'SYNTHETIC' }] });
+  await f.c.discover(); await drain();
+  assert.equal(f.c.getProductionInventory().authority, 'current');
+  assert.equal(f.c.getVolumeCapability('SYNTHETIC_A'), undefined);
+  assert.ok(f.changes.some(e => e.reasons.includes('inventory')));
+  batteryMessage(f, 'volume/state', { level: 6, hardwarePercentage: 40 });
+  assert.equal(c1Device(f).state.topics['volume/state'].value.level, 6);
+  assert.equal(c1Device(f).volume.livePairOrder, undefined);
+  f.c.setPolicy(); await drain();
+  f.changes.length = 0;
+  await f.c.discover(); await drain();
+  assert.ok(f.changes.some(e => e.reasons.includes('inventory')));
+  assert.equal(f.c.getVolumeCapability('SYNTHETIC_A').profile, 'normal-speaker');
+  assert.equal(c1Device(f).volume.speaker, false);
+  assert.equal(f.lifecycles.length, 1);
+});
+
+test('C1 authority-only invalidations notify once, coalesce and ignore retired callback generations', async () => {
+  const f = productionFixture(); await f.begin(); c1Context(f);
+  const reading = { level: 4, hardwarePercentage: 22 };
+  batteryMessage(f, 'volume/state', reading); await drain();
+  const before = f.changes.length;
+  batteryMessage(f, 'volume/state', {});
+  batteryMessage(f, 'metrics/headphones', { connected: [{}] }, { duplicate: true });
+  await drain();
+  assert.equal(f.changes.length, before + 1);
+  assert.deepEqual(f.changes.at(-1).reasons, ['observation']);
+  assert.equal(c1Device(f).volume.speaker, false);
+  assert.equal(c1Device(f).volume.livePairOrder, undefined);
+  assert.deepEqual(c1Device(f).state.topics['volume/state'].value, reading);
+  f.boxes.push(box('SYNTHETIC_B')); await f.c.discover(); await drain();
+  const count = f.changes.length;
+  batteryMessage(f, 'volume/state', {}); c1Offline({ ...f, lifecycles: [f.lifecycles[0]] });
+  await drain(); assert.equal(f.changes.length, count);
+  assert.equal(c1Device(f).state.volume.shutdown, false);
+});
+
+test('C1 provisional live output cannot clear account shutdown if a sibling forces replacement before connected', async () => {
+  const f = productionFixture(); await f.begin(); c1Offline(f);
+  batteryMessage(f, 'metrics/headphones', c1Speaker);
+  f.boxes.push(box('SYNTHETIC_B')); await f.c.discover(); c1Context(f);
+  assert.equal(c1Device(f).volume.speaker, false);
+  assert.equal(c1Device(f).state.volume.shutdown, true);
+  batteryMessage(f, 'metrics/headphones', c1Speaker, {}, f.lifecycles.at(-1));
+  assert.equal(c1Device(f).volume.speaker, true);
+});
+
+test('C1 incomplete discovery cannot erase shutdown when approval subsequently returns', async () => {
+  const f = productionFixture(); await f.begin(); c1Offline(f);
+  f.boxesResult = { ...ok([]), diagnostics: { ...diagnostics, rejectedEntries: 1 } };
+  await f.c.discover();
+  assert.equal(f.c.getVolumeCapability('SYNTHETIC_A'), undefined);
+  f.boxesResult = undefined; f.boxes.push(box('SYNTHETIC_B'));
+  await f.c.discover(); c1Context(f);
+  assert.equal(c1Device(f).state.volume.shutdown, true);
+  assert.equal(c1Device(f).volume.speaker, false);
+  assert.equal(c1Device(f).volume.online, true);
+});
+
+test('R1 capability alone notifies withdrawal and restoration on the current production slot', async () => {
+  const observed = [];
+  const policy = { rules: [{ product: 'tb2', generation: 'tng', family: 'toniebox-2', decision: 'validated',
+    protocol: 'ici-seven-state-topics', evidence: 'SYNTHETIC', requiredFeatures: ['stateOnly'] }] };
+  const f = fixture({ options: { policy, enablePlaybackCommands: true, onProductionChange: event => {
+    observed.push({ reasons: event.reasons, profile: f.c.getVolumeCapability('SYNTHETIC_A')?.profile });
+  } } });
+  await f.begin(); await drain();
+  assert.equal(f.c.getVolumeCapability('SYNTHETIC_A').profile, 'normal-speaker');
+  const slot = f.lifecycles[0];
+  for (const withdraw of [true, false]) {
+    observed.length = 0;
+    const expected = [{ reasons: ['inventory'], profile: withdraw ? undefined : 'normal-speaker' }];
+    // Negative control: the assertion must reject a missing transition even after successful discovery.
+    await f.c.discover(); await drain();
+    assert.deepEqual(observed, []);
+    assert.throws(() => assert.deepEqual(observed, expected), assert.AssertionError);
+    f.boxes = [withdraw ? box(undefined, { features: ['playbackControls', 'stateOnly'] }) : box()];
+    await f.c.discover(); await drain();
+    assert.deepEqual(observed, expected);
+    assert.equal(f.c.getProductionInventory().authority, 'current');
+    assert.equal(f.lifecycles.length, 1);
+    assert.equal(f.lifecycles[0], slot);
+    assert.equal(slot.stops, 0);
+  }
+});
+
+for (const [label, invalid] of [['backslash', [box(undefined, { macAddress: 'BAD\\MAC' })]],
+  ['overlength', [box(undefined, { macAddress: 'M'.repeat(257) })]],
+  ['conflict', [box(), box('OTHER', { macAddress: box().macAddress })]],
+  ['household', [box(undefined, { householdId: 'OTHER', macAddress: 'OTHER_MAC' })]]]) {
+  for (const sibling of [false, true]) {
+    test('R1 shutdown survives ' + label + ' route, sibling=' + sibling, async () => {
+      const f = productionFixture();
+      const others = sibling ? [box('SYNTHETIC_B')] : [];
+      f.boxes.push(...others); await f.begin(); c1Offline(f);
+      assert.equal(c1Device(f).state.volume.shutdown, true);
+      f.boxes = [...invalid, ...others]; await f.c.discover();
+      assert.equal(f.c.getVolumeCapability('SYNTHETIC_A'), undefined);
+      if (sibling) {
+        c1Context(f, f.lifecycles.at(-1), 'SYNTHETIC_B');
+        assert.equal(f.c.getDevice('SYNTHETIC_B').volume.speaker, true);
+      }
+      f.boxes = [box(), ...others]; await f.c.discover();
+      const lane = f.lifecycles.at(-1);
+      c1Context(f, lane);
+      assert.equal(c1Device(f).volume.online, true);
+      assert.equal(c1Device(f).state.volume.shutdown, true);
+      assert.equal(c1Device(f).volume.speaker, false);
+      batteryMessage(f, 'metrics/headphones', c1Speaker, {}, lane);
+      assert.equal(c1Device(f).volume.speaker, true);
+      assert.equal(c1Device(f).state.volume.shutdown, false);
+    });
+  }
+}
+
+test('R1 verified replacement retires the old obligation even if the original identity returns', async () => {
+  const f = productionFixture(); await f.begin(); c1Offline(f);
+  f.boxes = [box(undefined, { macAddress: 'VALID_OTHER' })]; await f.c.discover();
+  f.boxes = [box()]; await f.c.discover(); c1Context(f);
+  assert.equal(c1Device(f).volume.speaker, true);
+});
+
+for (const value of [{}, { level: 4 }, { hardwarePercentage: 22 }]) {
+  test('R1 intervening invalidation survives coalesced complete feedback ' + (Object.keys(value)[0] ?? 'malformed'), async () => {
+    const f = productionFixture(); await f.begin(); c1Context(f);
+    const send = report => batteryMessage(f, 'volume/state', report);
+    const malformed = Object.keys(value).length === 0;
+    if (malformed) {
+      send({});
+    }
+    await drain(); f.changes.length = 0;
+    const admission = c1Device(f).state.volume.order;
+    send(value);
+    const boundary = c1Device(f).state.volume.invalidatedAt;
+    send({ level: 4, hardwarePercentage: 22 });
+    assert.equal(f.changes.length, 0);
+    await drain();
+    assert.ok(boundary > admission);
+    assert.equal(c1Device(f).state.volume.invalidatedAt, boundary);
+    assert.ok(c1Device(f).volume.livePairOrder > boundary);
+    assert.deepEqual(f.changes.map(e => e.reasons), [['observation']]);
+    if (malformed) {
+      send({}); await drain(); f.changes.length = 0;
+      send({}); send({}); await drain();
+      assert.deepEqual(f.changes, []);
+    }
+  });
+}
+
+test('R1 replacement provenance reaches production observers once per effective change', async () => {
+  const f = productionFixture(); await f.begin(); c1Context(f); await drain();
+  const status = f.lifecycles[0].options.onStatus;
+  status({ phase: 'connecting', connected: false, replacement: 'proactive' }); await drain();
+  f.changes.length = 0;
+  const retry = { phase: 'waiting-retry', connected: false };
+  status(retry); status(retry); await drain();
+  assert.deepEqual(f.changes.map(e => e.reasons), [['transport']]);
+  assert.equal(c1Device(f).volume.replacement, undefined);
+  assert.equal(c1Device(f).volume.speaker, false);
+  status(retry); await drain(); assert.equal(f.changes.length, 1);
+  status({ phase: 'ready', connected: true, session: 2 });
+  assert.equal(c1Device(f).volume.speaker, false);
+});

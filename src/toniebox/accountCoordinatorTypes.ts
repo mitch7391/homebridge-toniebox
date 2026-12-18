@@ -4,7 +4,7 @@ import type { AuthClient, AuthCredentials } from './authTypes.js';
 import type { DeviceObservation } from './backendState.js';
 import type { DiscoveryClient } from './discoveryTypes.js';
 import type { MqttLifecycle, MqttLifecycleOptions, MqttLifecycleStatus } from './mqttLifecycleTypes.js';
-import type { CompatibilityPolicy } from './routingTypes.js';
+import type { CompatibilityPolicy, VolumeCapability } from './routingTypes.js';
 import type { TokenClock, TokenScheduler } from './tokenManagerTypes.js';
 
 /** Conservative account-wide budget: at most four isolated experiments, plus one production connection.
@@ -98,6 +98,8 @@ export interface AccountCoordinator {
   /** Detached, frozen current production authority only. Empty after revocation; excludes experiments.
    * last-known means existing approval retained by reconciliation, never permission inferred from state. */
   getProductionInventory(): ProductionInventory;
+  /** Current reference compatibility only. A physical command needs a separate trusted grant. */
+  getVolumeCapability(routeId: string): VolumeCapability | undefined;
   getDevice(routeId: string, lane?: 'production' | 'experimental', nowMs?: number): DeviceObservation | undefined;
   /** Revokes context before clearing tokens; both token and discovery cooldowns survive. */
   clear(): void;

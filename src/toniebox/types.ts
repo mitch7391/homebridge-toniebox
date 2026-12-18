@@ -63,8 +63,24 @@ export type ParseResult =
   | { readonly kind: 'ignored'; readonly reason: 'unknown-topic' }
   | { readonly kind: 'invalid'; readonly reason: 'invalid-topic' | 'invalid-json' | 'invalid-payload' };
 
+/** Per-device ordering within a session. No telemetry values are copied here. */
+export interface VolumeEvidence {
+  readonly session: number;
+  readonly order: number;
+  readonly shutdown: boolean;
+  /** Last loss of confidence, including failures with no replacement snapshot. */
+  readonly invalidatedAt?: number;
+  readonly readingInvalid?: boolean;
+  readonly online?: number;
+  readonly output?: number;
+  readonly percentage?: number;
+  readonly pair?: number;
+  readonly duplicate?: 'online-state' | 'metrics/headphones' | 'volume/state';
+}
+
 /** Receipt time is not the device publication time, especially for retained data. */
 export interface Delivery {
+  readonly duplicate?: boolean;
   readonly receivedAtMs: number;
   readonly retained: boolean;
   readonly session: number;
@@ -87,6 +103,7 @@ export interface DeviceState {
   readonly settingsEvent?: TopicSnapshot<TopicValues['settings-applied']>;
   /** A non-connected report invalidates earlier playback evidence without erasing it. */
   readonly playbackNeedsLiveUpdate: boolean;
+  readonly volume: VolumeEvidence;
   /** Session of qualifying live charging evidence; absent after battery authority invalidation. */
   readonly batteryChargingSession?: number;
 }

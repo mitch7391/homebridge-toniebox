@@ -6,14 +6,14 @@ import { createDiscoveryClient } from './discoveryClient.js';
 import { createDiscoveryRunner } from './discoveryRunner.js';
 import { createMqttLifecycle, playbackPublishResult } from './mqttLifecycle.js';
 import { createBackendState } from './backendState.js';
-import { approveRoutes, reconcileRoutes } from './routingPolicy.js';
+import { approveRoutes, reconcileRoutes, volumeCapabilities } from './routingPolicy.js';
 import type { PlaybackAction } from './mqttTransportTypes.js';
 import type { AuthCredentials } from './authTypes.js';
 import type { BackendState } from './backendState.js';
 import type { DiscoveryResult, DiscoveryRequestOptions } from './discoveryTypes.js';
 import type { DiscoveryRunner, DiscoveryRunResult } from './discoveryRunnerTypes.js';
 import type { MqttLifecycle, MqttLifecycleStatus } from './mqttLifecycleTypes.js';
-import type { ApprovedRoutePlan, CompatibilityPolicy } from './routingTypes.js';
+import type { ApprovedRoutePlan, CompatibilityPolicy, VolumeCapability } from './routingTypes.js';
 import type { TokenClock, TokenManager } from './tokenManagerTypes.js';
 import { MAX_EXPERIMENTAL_CONNECTIONS } from './accountCoordinatorTypes.js';
 import type { AccountCoordinator, AccountCoordinatorOptions, CoordinatorFailure, CoordinatorResult, CoordinatorStatus,
@@ -96,7 +96,13 @@ interface Command {
   removeAbort?: () => void;
 }
 interface Operation { promise: Promise<CoordinatorResult>; resolve(value: CoordinatorResult): void }
+// The account context owns only negative evidence. Sessions, output and Volume stay in BackendState.
+function speakerOwner(account: string, household: string, mac: string): string {
+  return JSON.stringify([account, household, mac.toUpperCase(), 'tb2', 'tng', 'normal-speaker']);
+}
+
 interface Context {
+  readonly shutdown: Map<string, string>;
   key: symbol;
   controller: AbortController;
   runner?: DiscoveryRunner;
@@ -117,6 +123,7 @@ class Coordinator implements AccountCoordinator {
   readonly #clock: TokenClock;
   readonly #tokens: TokenManager;
   #context?: Context;
+  #bindingSequence = 0;
   readonly #commands = new Map<string, Command>();
   #commandAdmission = false;
   #commandCleanup = false;
@@ -475,7 +482,7 @@ class Coordinator implements AccountCoordinator {
     for (const slot of this.#slots(c)) {
       quiet(() => slot.lifecycle?.stop());
     }
-    c.experiments.clear(); c.production = undefined;
+    c.shutdown.clear(); c.experiments.clear(); c.production = undefined;
   }
   #fatal(reason: CoordinatorFailure): void {
     if (this.#stopped) {
@@ -525,7 +532,7 @@ class Coordinator implements AccountCoordinator {
         this.#credentials = undefined; this.#fatal('authentication'); return fail('authentication');
       }
       this.#credentials = value;
-      const c: Context = { key: Symbol(), controller: new AbortController(), experiments: new Map(), started: false };
+      const c: Context = { key: Symbol(), controller: new AbortController(), experiments: new Map(), shutdown: new Map(), started: false };
       this.#context = c;
       this.#commissioning?.reset();
       if (this.#commissioning || this.#options.enablePlaybackCommands === true) {
@@ -620,8 +627,20 @@ class Coordinator implements AccountCoordinator {
     }
     return { ok: true };
   }
-  #install(c: Context, plan: ApprovedRoutePlan): Slot {
-    const slot: Slot = { active: true, plan, state: createBackendState({ context: c.key }), status: { phase: 'idle', connected: false } };
+  #volumeInventory(c: Context, slot: Slot, qualified: ReadonlyMap<string, VolumeCapability>): boolean {
+    const shutdown = new Set<string>();
+    for (const r of slot.plan.routes) {
+      if (slot.plan.lane === 'production' && r.identity.product === 'tb2' && r.identity.generation === 'tng'
+        && c.shutdown.get(r.routeId) === speakerOwner(slot.plan.accountUuid, r.householdId, r.macAddress)) {
+        shutdown.add(r.routeId);
+      }
+    }
+    return slot.state.setVolumeInventory(qualified, shutdown);
+  }
+
+  #install(c: Context, plan: ApprovedRoutePlan, qualified: ReadonlyMap<string, VolumeCapability> = new Map()): Slot {
+    const state = createBackendState({ context: c.key, ownerSeed: this.#bindingSequence++ });
+    const slot: Slot = { active: true, plan, state, status: { phase: 'idle', connected: false } };
     // Install the gate before a lifecycle factory or start() can deliver buffered observations.
     if (plan.lane === 'production') {
       slot.state.setBatteryInventoryCurrent(this.#status.authority === 'current');
@@ -630,6 +649,7 @@ class Coordinator implements AccountCoordinator {
     if (!bound.ok) {
       throw new Error('Invalid binding');
     }
+    this.#volumeInventory(c, slot, qualified);
     const live = (): boolean => this.#current(c) && slot.active;
     let previouslyReady = false;
     let diagnosticTransition: object = {};
@@ -690,6 +710,21 @@ class Coordinator implements AccountCoordinator {
       onMessage: message => {
         if (live()) {
           const applied = bound.binding.onMessage(message);
+          // D.1 must consume each result (including rejected volumeInvalidation) here, before
+          // reentrant callbacks or coalesced presentation notices. Later feedback cannot rescue a failure.
+          if (applied.accepted && plan.lane === 'production'
+            && (message.topic.endsWith('/online-state') || message.topic.endsWith('/metrics/headphones'))) {
+            const route = plan.routes.find(r => r.routeId === message.routeId);
+            if (route?.identity.product === 'tb2' && route.identity.generation === 'tng') {
+              const owner = speakerOwner(plan.accountUuid, route.householdId, route.macAddress);
+              const observation = slot.state.getDevice(route.routeId);
+              if (observation?.state.volume.shutdown) {
+                c.shutdown.set(route.routeId, owner);
+              } else if (observation?.volume.speaker && c.shutdown.get(route.routeId) === owner) {
+                c.shutdown.delete(route.routeId);
+              }
+            }
+          }
           const pending = this.#commands.get(message.routeId);
           if (applied.accepted && plan.lane === 'production' && pending?.slot === slot && pending.context === c) {
             // Capture acceptance before any clock/status callback can reenter. A duplicate cannot renew confirmation.
@@ -699,7 +734,7 @@ class Coordinator implements AccountCoordinator {
             }
             this.#completeCommand(pending);
           }
-          if (plan.lane === 'production' && applied.accepted && live()) {
+          if (plan.lane === 'production' && (applied.accepted || applied.authorityChanged) && live()) {
             const session = slot.status.session;
             this.#productionNotice('observation',
               () => live() && c.production === slot && slot.status.phase === 'ready' && slot.status.session === session);
@@ -733,6 +768,21 @@ class Coordinator implements AccountCoordinator {
       this.#fatal('invalidated'); return;
     }
     this.#status = { ...this.#status, authority: decision.plan?.routes.length ? decision.authority : 'none' };
+    const approval = approveRoutes(result, c.key, this.#policy);
+    const qualified = this.#status.authority === 'current' ? volumeCapabilities(approval) : new Map<string, VolumeCapability>();
+    // Only complete, unambiguous discovery can prove removal or a change of owner.
+    if (approval.production) {
+      for (const [id, owner] of c.shutdown) {
+        const absent = !approval.observations.some(o => o.device.id === id);
+        // Enumeration proves absence, but only a freshly validated route can prove replacement.
+        const route = approval.production.routes.find(r => r.routeId === id);
+        if (absent || (route && (route.identity.product !== 'tb2' || route.identity.generation !== 'tng'
+          || owner !== speakerOwner(approval.production.accountUuid, route.householdId, route.macAddress)))) {
+          c.shutdown.delete(id);
+        }
+      }
+    }
+    const volumeChanged = c.production && this.#volumeInventory(c, c.production, qualified);
     // Retained slots keep receiving telemetry. Revoke charging before command cancellation can reenter.
     c.production?.state.setBatteryInventoryCurrent(this.#status.authority === 'current');
     if (this.#status.authority !== 'current') {
@@ -753,11 +803,10 @@ class Coordinator implements AccountCoordinator {
       }
       if (decision.plan?.routes.length) {
         c.uuid = decision.plan.accountUuid;
-        c.production = this.#install(c, decision.plan);
+        c.production = this.#install(c, decision.plan, qualified);
       }
     }
     // Experimental authority is fresh-run-only; never reinterpret a production-only reconciliation API.
-    const approval = approveRoutes(result, c.key, this.#policy);
     // Reject the entire oversized set: no ordering-dependent selection and no production disruption.
     const limited = approval.experimental.length > MAX_EXPERIMENTAL_CONNECTIONS;
     this.#status = { ...this.#status, experimentalAdmission: limited ? 'resource-limit' : undefined };
@@ -781,7 +830,7 @@ class Coordinator implements AccountCoordinator {
       quiet(() => this.#commissioning!.discovery(result, approval, c.production?.plan.routes.length ?? 0,
         this.#policy, () => this.#current(c)));
     }
-    if (this.#current(c) && (c.production !== previousProduction || this.#status.authority !== previousAuthority)) {
+    if (this.#current(c) && (volumeChanged || c.production !== previousProduction || this.#status.authority !== previousAuthority)) {
       const production = c.production;
       this.#productionNotice('inventory', () => this.#current(c) && c.production === production);
     }
@@ -976,6 +1025,11 @@ class Coordinator implements AccountCoordinator {
         ...(route.identity.name === undefined ? {} : { displayName: route.identity.name }),
       }))),
     });
+  }
+
+  getVolumeCapability(routeId: string): VolumeCapability | undefined {
+    const c = this.#context;
+    return c && this.#current(c) && this.#status.authority === 'current' ? c.production?.state.getVolumeCapability(routeId) : undefined;
   }
 
   getStatus(): CoordinatorStatus {

@@ -535,3 +535,226 @@ test('inventory loss preserves detached battery history and gates admission befo
   f.state.invalidate(); f.state.setBatteryInventoryCurrent(true);
   assert.equal(send(80).accepted, false); assert.equal(f.get(), undefined);
 });
+
+const speakerReport = { speaker: { output: true }, connected: [] };
+function volumeReady(f) {
+  active(f);
+  f.binding.onMessage(message('metrics/headphones', speakerReport));
+  f.binding.onMessage(message('volume/state', { level: 6, hardwarePercentage: 40 }));
+  assert.ok(f.get().volume.livePairOrder);
+}
+
+test('C1 missed wake stays blocked across retained repeats, elapsed time and proactive replacements', () => {
+  const f = fixture(); volumeReady(f);
+  f.binding.onMessage(message('online-state', { onlineState: 'offline' }));
+  f.binding.onStatus({ phase: 'waiting-retry', connected: false });
+  assert.equal(f.get().volume.online, false);
+  for (const session of [2, 3, 4]) {
+    f.binding.onStatus({ ...ready(session), replacement: session === 2 ? 'recovery' : 'proactive' });
+    const meta = { session, retained: true, receivedAtMs: session * 86400000 };
+    f.binding.onMessage(message('online-state', { onlineState: 'connected' }, meta));
+    f.binding.onMessage(message('metrics/headphones', speakerReport, meta));
+    f.binding.onMessage(message('metrics/headphones', speakerReport, meta));
+    f.binding.onMessage(message('volume/state', { hardwarePercentage: 30 }, meta));
+    f.binding.onMessage(message('metrics/headphones', speakerReport, { session, duplicate: true }));
+    f.binding.onMessage(message('metrics/headphones', speakerReport, { session: session - 1 }));
+    assert.equal(f.get().volume.online, true);
+    assert.equal(f.get().volume.speaker, false);
+    assert.equal(f.get().volume.percentage, 30);
+    assert.equal(f.get().state.volume.shutdown, true);
+    assert.equal(f.get().volume.replacement, session === 2 ? 'recovery' : 'proactive');
+  }
+  f.binding.onMessage(message('metrics/headphones', speakerReport, { session: 4 }));
+  assert.equal(f.get().volume.speaker, true);
+  assert.equal(f.get().state.volume.shutdown, false);
+  assert.equal(f.get().volume.livePairOrder, undefined);
+});
+
+test('C1 routine replacement never transfers positive evidence, retained context may requalify', () => {
+  const f = fixture(); volumeReady(f);
+  f.binding.onStatus({ phase: 'connecting', connected: false, replacement: 'proactive' });
+  assert.equal(f.get().volume.speaker, false);
+  assert.equal(f.get().volume.percentage, undefined);
+  f.binding.onStatus(ready(2));
+  const retained = { session: 2, retained: true };
+  f.binding.onMessage(message('online-state', { onlineState: 'connected' }, retained));
+  assert.equal(f.get().volume.speaker, false);
+  f.binding.onMessage(message('metrics/headphones', speakerReport, retained));
+  assert.equal(f.get().volume.speaker, true);
+  assert.equal(f.get().volume.livePairOrder, undefined);
+  assert.equal(f.get().volume.percentage, undefined);
+});
+
+for (const topic of ['volume/state', 'metrics/headphones']) {
+  test('C1 scoped malformed ' + topic + ' preserves snapshots and revokes evidence only on its current route', () => {
+    const f = fixture(); volumeReady(f);
+    const before = f.get();
+    for (const patch of [{ routeId: 'OTHER' }, { session: 0 }, { topic: 'external/toniebox/OTHER/' + topic },
+      { topic: 'external/toniebox/SYNTHETIC_A_MAC/playback/state' }, { topic: 'external/toniebox/SYNTHETIC_A_MAC/metrics/battery' }]) {
+      assert.equal(f.binding.onMessage(message(topic, {}, patch)).accepted, false);
+      assert.deepEqual(f.get(), before);
+    }
+    const result = f.binding.onMessage(message(topic, {}));
+    assert.equal(result.accepted, false); assert.equal(result.authorityChanged, true);
+    const after = f.get();
+    assert.deepEqual(after.state.topics, before.state.topics);
+    assert.equal(after.volume.livePairOrder, undefined);
+    assert.equal(after.volume.speaker, topic === 'volume/state');
+    assert.equal(after.volume.percentage, topic === 'volume/state' ? undefined : 40);
+    assert.equal(after.playback, 'playing');
+    const repeated = f.binding.onMessage(message(topic, {}));
+    assert.equal(repeated.authorityChanged, undefined);
+    assert.deepEqual(f.get().state.topics, before.state.topics);
+    if (topic === 'volume/state') {
+      assert.ok(repeated.volumeInvalidation > after.state.volume.order);
+    }
+    f.binding.onMessage(message('metrics/headphones', speakerReport));
+    assert.equal(f.get().volume.livePairOrder, undefined);
+    f.binding.onMessage(message('volume/state', { level: 4, hardwarePercentage: 22 }));
+    assert.ok(f.get().volume.livePairOrder > before.volume.livePairOrder);
+  });
+}
+
+test('C1 provisional wake cannot cross session or binding generation', () => {
+  const f = fixture(); volumeReady(f);
+  f.binding.onMessage(message('online-state', { onlineState: 'disconnected' }));
+  f.binding.onMessage(message('metrics/headphones', speakerReport));
+  const prior = f.get();
+  const next = f.state.bind(plan()).binding;
+  next.onStatus(ready(1));
+  next.onMessage(message('online-state', { onlineState: 'connected' }));
+  next.onMessage(message('metrics/headphones', speakerReport, { retained: true }));
+  assert.equal(f.binding.onMessage(message('metrics/headphones', speakerReport)).accepted, false);
+  assert.notEqual(f.get().volume.ownerGeneration, prior.volume.ownerGeneration);
+  assert.equal(f.get().volume.speaker, false);
+  assert.equal(f.get().state.volume.shutdown, true);
+});
+
+test('C1 duplicate receipts cannot promote retained context or renew a live pair', () => {
+  const f = fixture(); volumeReady(f);
+  const before = f.get();
+  const dup = { duplicate: true, receivedAtMs: 111111 };
+  f.binding.onMessage(message('volume/state', { level: 6, hardwarePercentage: 40 }, dup));
+  assert.equal(f.get().state.topics['volume/state'].duplicate, true);
+  assert.equal(f.get().volume.livePairOrder, before.volume.livePairOrder);
+  assert.equal(f.get().state.volume.order, before.state.volume.order);
+  f.binding.onStatus(ready(2));
+  const value = { level: 6, hardwarePercentage: 40 };
+  for (const [topic, payload] of [['online-state', { onlineState: 'connected' }], ['metrics/headphones', speakerReport], ['volume/state', value]]) {
+    f.binding.onMessage(message(topic, payload, { session: 2, retained: true }));
+  }
+  f.binding.onMessage(message('volume/state', value, { ...dup, session: 2 }));
+  assert.equal(f.get().freshness['volume/state'], 'retained');
+  assert.equal(f.get().volume.livePairOrder, undefined);
+});
+
+test('C1 malformed evidence invalidates eligible confirmation even before a first Volume reading', () => {
+  const f = fixture(); active(f);
+  f.binding.onMessage(message('metrics/headphones', speakerReport));
+  const before = f.get();
+  assert.equal(before.volume.speaker, true);
+  assert.equal(before.volume.percentage, undefined);
+  assert.equal(f.binding.onMessage(message('volume/state', {})).authorityChanged, true);
+  const after = f.get();
+  assert.ok(after.state.volume.invalidatedAt > before.state.volume.order);
+  assert.deepEqual(after.state.topics, before.state.topics);
+  assert.equal(after.volume.speaker, true);
+  assert.equal(after.volume.livePairOrder, undefined);
+  f.binding.onMessage(message('volume/state', { level: 4, hardwarePercentage: 22 }));
+  assert.ok(f.get().volume.livePairOrder > after.state.volume.invalidatedAt);
+});
+
+test('C1 malformed retained payloads revoke confidence without replacing live telemetry', () => {
+  const f = fixture(); volumeReady(f);
+  const before = f.get();
+  for (const topic of ['volume/state', 'metrics/headphones']) {
+    assert.equal(f.binding.onMessage(message(topic, {}, { retained: true })).authorityChanged, true);
+  }
+  assert.deepEqual(f.get().state.topics, before.state.topics);
+  assert.equal(f.get().volume.speaker, false);
+  assert.equal(f.get().volume.percentage, undefined);
+});
+
+test('R1 repeated malformed Volume remains synchronous without renewing presentation notices', () => {
+  const f = fixture(); active(f);
+  f.binding.onMessage(message('metrics/headphones', speakerReport));
+  const original = f.get();
+  assert.equal(original.volume.speaker, true);
+  assert.equal(original.volume.percentage, undefined);
+  const first = f.binding.onMessage(message('volume/state', {}));
+  const admission = f.get().state.volume.order;
+  const count = f.notices.length;
+  for (const patch of [{ session: 0 }, { routeId: 'OTHER' }, { topic: 'external/toniebox/OTHER/volume/state' },
+    { topic: 'external/toniebox/SYNTHETIC_A_MAC/playback/state' }]) {
+    assert.equal(f.binding.onMessage(message('volume/state', {}, patch)).volumeInvalidation, undefined);
+    assert.equal(f.get().state.volume.order, admission);
+  }
+  const second = f.binding.onMessage(message('volume/state', {}));
+  const marker = f.get().state.volume.invalidatedAt;
+  assert.ok(marker > admission);
+  assert.equal(first.volumeInvalidation, admission);
+  assert.equal(second.volumeInvalidation, marker);
+  assert.equal(second.accepted, false);
+  assert.equal(second.authorityChanged, undefined);
+  assert.equal(f.notices.length, count);
+  assert.deepEqual(f.get().state.topics, original.state.topics);
+  const complete = f.binding.onMessage(message('volume/state', { level: 4, hardwarePercentage: 22 }));
+  assert.equal(complete.volumeInvalidation, undefined);
+  assert.equal(f.get().state.volume.invalidatedAt, marker);
+  assert.ok(f.get().volume.livePairOrder > marker);
+  const next = f.state.bind(plan()).binding;
+  next.onStatus(ready(1));
+  const current = f.get();
+  assert.equal(f.binding.onMessage(message('volume/state', {})).reason, 'stale');
+  assert.deepEqual(f.get(), current);
+});
+
+for (const partial of [{ hardwarePercentage: 22.5 }, { level: 4 }]) {
+  test('R1 partial Volume without a preceding pair invalidates in order ' + Object.keys(partial)[0], () => {
+    const f = fixture(); active(f);
+    f.binding.onMessage(message('metrics/headphones', speakerReport));
+    const send = (value, patch) => f.binding.onMessage(message('volume/state', value, patch));
+    const admission = f.get().state.volume.order;
+    const result = send(partial);
+    const marker = f.get().state.volume.invalidatedAt;
+    assert.ok(marker > admission);
+    assert.equal(result.volumeInvalidation, marker);
+    assert.equal(result.accepted, true);
+    assert.deepEqual(f.get().state.topics['volume/state'].value, partial);
+    assert.equal(f.get().volume.percentage, partial.hardwarePercentage);
+    assert.equal(f.get().volume.livePairOrder, undefined);
+    assert.equal(send(partial, { duplicate: true }).volumeInvalidation, undefined);
+    const complete = { level: 4, hardwarePercentage: 22 };
+    send(complete);
+    assert.equal(f.get().state.volume.invalidatedAt, marker);
+    const confirmed = f.get().volume.livePairOrder;
+    assert.ok(confirmed > marker);
+    for (const patch of [{ retained: true }, { session: 0 }, { routeId: 'OTHER' }]) {
+      assert.equal(send(partial, patch).volumeInvalidation, undefined);
+      assert.equal(f.get().volume.livePairOrder, confirmed);
+    }
+    assert.ok(send(partial).volumeInvalidation > confirmed);
+    assert.deepEqual(f.get().state.topics['volume/state'].value, partial);
+    assert.equal(f.get().volume.livePairOrder, undefined);
+  });
+}
+
+for (const status of [{ phase: 'waiting-retry' }, { phase: 'connecting', replacement: 'recovery' }, { phase: 'stopped' }]) {
+  test('R1 proactive provenance retires on ' + status.phase, () => {
+    const f = fixture(); volumeReady(f);
+    const report = patch => f.binding.onStatus({ connected: false, ...patch });
+    const proactive = { phase: 'connecting', replacement: 'proactive' };
+    report(proactive);
+    assert.equal(f.get().volume.replacement, 'proactive');
+    const count = f.notices.length;
+    assert.equal(report(proactive).changed, false);
+    assert.equal(f.notices.length, count);
+    report(status);
+    assert.equal(f.get().volume.replacement, status.replacement);
+    assert.equal(f.get().volume.speaker, false);
+    assert.equal(f.get().volume.livePairOrder, undefined);
+    assert.deepEqual(f.notices.slice(count), [{ kind: 'transport' }]);
+    report(status);
+    assert.equal(f.notices.length, count + 1);
+  });
+}
