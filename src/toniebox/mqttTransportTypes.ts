@@ -1,4 +1,6 @@
 import type { IClientOptions, MqttClient } from 'mqtt';
+import type { VolumeGrant, VolumeLevel } from './routingTypes.js';
+import type { VolumeAuthority } from './volumeGrant.js';
 import type { Duplex } from 'node:stream';
 
 export interface MqttRoute { readonly routeId: string; readonly macAddress: string }
@@ -45,7 +47,22 @@ export type PlaybackPublishResult = { readonly ok: true; readonly acknowledgemen
   readonly reason: PlaybackPublishFailure;
   readonly delivery: 'not-dispatched' | 'uncertain';
 };
+/** Private, frozen and single-operation. Identity must match the owning lifecycle's active handoff. */
+export interface VolumePublication {
+  readonly grant: VolumeGrant;
+  readonly session: number;
+  readonly level: VolumeLevel;
+  readonly deadline: number;
+  readonly signal: AbortSignal;
+}
+export interface VolumeChannel {
+  readonly owner: VolumeAuthority;
+  current(request: VolumePublication): boolean;
+  /** Non-reentrant last step immediately before MQTT.js. */
+  invoking(request: VolumePublication): boolean;
+}
 export interface MqttConnectOptions {
+  readonly volume?: VolumeChannel;
   readonly signal?: AbortSignal;
   /** Explicit subset of connect() route IDs. Empty by default; copied before connecting. */
   readonly playbackRouteIds?: readonly string[];
@@ -54,6 +71,7 @@ export interface MqttTransport {
   connect(credentials: MqttCredentials, routes: readonly MqttRoute[], options?: MqttConnectOptions): Promise<MqttResult>;
   /** Ready-only, QoS 1, non-retained. One pending request, 3s acknowledgement deadline; no replay. */
   publishPlayback(routeId: string, action: PlaybackAction, options?: { readonly signal?: AbortSignal }): Promise<PlaybackPublishResult>;
+  publishVolume(request: VolumePublication): Promise<PlaybackPublishResult>;
   getStatus(): MqttStatus;
   close(): void;
 }

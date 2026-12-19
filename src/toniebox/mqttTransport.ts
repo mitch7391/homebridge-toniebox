@@ -5,6 +5,8 @@ import { Duplex, Transform } from 'node:stream';
 
 import { MqttClient } from 'mqtt';
 import WebSocket, { createWebSocketStream } from 'ws';
+import { VolumeAuthority } from './volumeGrant.js';
+import type { VolumeChannel, VolumePublication } from './mqttTransportTypes.js';
 import type { MqttCredentials, MqttFailure, MqttMessage, MqttResult, MqttRoute,
   MqttStatus, MqttTransport, MqttTransportOptions, PlaybackPublishFailure, PlaybackPublishResult } from './mqttTransportTypes.js';
 
@@ -13,10 +15,11 @@ const PAYLOAD_LIMIT = 64 * 1024;
 const BUFFER_LIMIT = 1024 * 1024;
 const PUBLISH_ACK_MS = 3000;
 // Provisional broker queue lifetime; not cancellation or a physical execution deadline.
-const PLAYBACK_EXPIRY_SECONDS = 3;
+const COMMAND_EXPIRY_SECONDS = 3;
 const COMMAND_PAYLOAD_LIMIT = 64;
 const PUBACK_REASONS = new Set([0, 16, 128, 131, 135, 144, 145, 151, 153]);
 interface Publication {
+  readonly volume?: VolumePublication;
   readonly topic: string;
   readonly payload: string;
   deadline: number;
@@ -157,6 +160,12 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
   let connectCalled = false;
   const topics = new Map<string, string>();
   const playbackTopics = new Map<string, string>();
+  const volumeRoutes = new Map<string, string>();
+  let volumeChannel: VolumeChannel | undefined;
+  let account: string;
+  const authorised = (v: VolumePublication): boolean =>
+    !!volumeChannel && v.grant.accountUuid === account && volumeRoutes.get(v.grant.routeId) === v.grant.macAddress
+    && !!VolumeAuthority.signal(volumeChannel.owner, v.grant, v.level, v.session) && volumeChannel.current(v) === true;
   // Never reuse a command packet ID in this single-use client: a late ACK cannot
   // complete another command. Bounded by MQTT's 65,535 packet identifiers.
   const usedPublishIds = new Set<number>();
@@ -261,6 +270,10 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
         settlePublication(p, publishFailure(active() ? 'interrupted' : 'closed', p.invoked));
         return false;
       }
+      if (p.volume && !authorised(p.volume)) {
+        settlePublication(p, publishFailure('not-authorised', p.invoked));
+        return false;
+      }
       if (now().monotonicMs >= p.deadline) {
         settlePublication(p, publishFailure('timeout', p.invoked));
         return false;
@@ -277,7 +290,7 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
     }
   };
   const completePublication = (p: Publication): void => {
-    if (!publicationCurrent(p) || !p.callbackDone) {
+    if (!publicationCurrent(p) || !p.callbackDone || (p.volume && dispatching)) {
       return;
     }
     const reason = p.acknowledgement;
@@ -293,7 +306,7 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
     // A callback without a matching PUBACK is not success; the deadline still applies.
   };
   function onPacketSend(packet: { cmd: string; topic?: string; payload?: unknown; qos?: number;
-    retain?: boolean; messageId?: number; properties?: unknown }): void {
+    retain?: boolean; dup?: boolean; messageId?: number; properties?: unknown }): void {
     const p = publication;
     try {
       if (packet.cmd !== 'publish') {
@@ -309,8 +322,8 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
         return;
       }
       const id = packet.messageId;
-      if (expiry !== PLAYBACK_EXPIRY_SECONDS || p.packetId !== undefined || !Number.isInteger(id) || id === undefined || id < 1 || id > 65535
-        || usedPublishIds.has(id) || packet.topic !== p.topic || packet.qos !== 1 || packet.retain !== false
+      if (expiry !== COMMAND_EXPIRY_SECONDS || p.packetId !== undefined || !Number.isInteger(id) || id === undefined || id < 1 || id > 65535
+        || (p.volume && packet.dup !== false) || usedPublishIds.has(id) || packet.topic !== p.topic || packet.qos !== 1 || packet.retain !== false
         || !(typeof packet.payload === 'string' || Buffer.isBuffer(packet.payload))
         || packet.payload.toString() !== p.payload) {
         settlePublication(p, publishFailure('dependency', true));
@@ -334,10 +347,16 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
       if (packet.cmd !== 'puback' || packet.messageId !== p.packetId || p.packetId === undefined) {
         return; // Unrelated and late ACKs cannot acquire an operation's authority.
       }
-      if (!publicationCurrent(p) || p.acknowledgement !== undefined) {
+      if (!publicationCurrent(p)) {
         return;
       }
       const code = packet.reasonCode === undefined ? 0 : packet.reasonCode;
+      if (p.acknowledgement !== undefined) {
+        if (p.volume && code !== p.acknowledgement) {
+          settlePublication(p, publishFailure('invalid-acknowledgement', true));
+        }
+        return;
+      }
       if (!Number.isInteger(code) || !PUBACK_REASONS.has(code)) {
         settlePublication(p, publishFailure('invalid-acknowledgement', true)); return;
       }
@@ -539,6 +558,8 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
       settlePublication(publication, publishFailure(reason, publication.invoked));
     }
     playbackTopics.clear();
+    volumeRoutes.clear();
+    volumeChannel = undefined;
     usedPublishIds.clear();
     const settled = resolve;
     resolve = undefined;
@@ -570,87 +591,125 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
     settled?.({ ok: false, error: { ...error } });
     notify();
   };
+  function publish(routeId: string, action: string, requestOptions: { readonly signal?: AbortSignal },
+    volume?: VolumePublication): Promise<PlaybackPublishResult> {
+    let signal: AbortSignal | undefined;
+    try {
+      if (!text(routeId) || (!volume && !['play', 'pause'].includes(action)) || !requestOptions
+        || typeof requestOptions !== 'object' || Array.isArray(requestOptions)) {
+        return Promise.resolve(publishFailure('invalid-input'));
+      }
+      signal = requestOptions.signal;
+      if (signal !== undefined && !(signal instanceof AbortSignal)) {
+        return Promise.resolve(publishFailure('invalid-input'));
+      }
+      if (signal?.aborted) {
+        return Promise.resolve(publishFailure('cancelled'));
+      }
+      if (!active()) {
+        return Promise.resolve(publishFailure('closed'));
+      }
+      if (status.phase !== 'ready' || !client?.connected) {
+        return Promise.resolve(publishFailure('not-ready'));
+      }
+      const topic = volume ? (authorised(volume) ? 'external/toniebox/' + volume.grant.macAddress + '/app-control/volume' : undefined)
+        : playbackTopics.get(routeId);
+      if (!topic) {
+        return Promise.resolve(publishFailure('not-authorised'));
+      }
+      if (publication || dispatching || settling || usedPublishIds.size >= 65535) {
+        return Promise.resolve(publishFailure('capacity'));
+      }
+      const payload = volume ? JSON.stringify({ level: volume.level }) : action === 'play' ? '{"action":"start"}' : '{"action":"pause"}';
+      if (Buffer.byteLength(payload) > COMMAND_PAYLOAD_LIMIT) {
+        return Promise.resolve(publishFailure('invalid-input'));
+      }
+      const owner = client;
+      dispatching = true;
+      return new Promise<PlaybackPublishResult>(done => {
+        const p: Publication = { topic, payload, volume, owner, resolve: done, deadline: 0,
+          invoked: false, callbackDone: false, callbackFailed: false };
+        try {
+          // Install ownership before clock/scheduler/signal seams can reenter.
+          publication = p;
+          const start = now().monotonicMs;
+          p.deadline = Math.min(start + PUBLISH_ACK_MS, volume?.deadline ?? Infinity);
+          if (volume && (volume.deadline <= start || volume.deadline - start > 5000)) {
+            settlePublication(p, publishFailure(volume.deadline <= start ? 'timeout' : 'invalid-input'));
+            return;
+          }
+          if (publication !== p) {
+            return;
+          }
+          const abort = (): void => settlePublication(p, publishFailure('cancelled', p.invoked));
+          p.removeAbort = () => signal?.removeEventListener('abort', abort);
+          signal?.addEventListener('abort', abort, { once: true });
+          if (publication !== p) {
+            p.removeAbort(); return;
+          }
+          if (signal?.aborted) {
+            abort();
+          }
+          if (publication !== p) {
+            return;
+          }
+          armPublication(p);
+          const invoke = owner.publish;
+          if (!publicationCurrent(p)) {
+            return;
+          }
+          if (typeof invoke !== 'function' || (volume && (!owner.connected || !volumeChannel?.invoking(volume)))) {
+            settlePublication(p, publishFailure('interrupted'));
+            return;
+          }
+          p.invoked = true; // Calling the library makes downstream delivery uncertain, even if it throws.
+          invoke.call(owner, topic, payload, {
+            qos: 1, retain: false, ...(volume ? { dup: false } : {}), properties: { messageExpiryInterval: COMMAND_EXPIRY_SECONDS },
+          }, error => {
+            if (publication !== p) {
+              return;
+            }
+            if (p.callbackDone) {
+              if (volume && p.callbackFailed !== !!error) {
+                settlePublication(p, publishFailure('publish-error', true));
+              }
+              return;
+            }
+            p.callbackDone = true; p.callbackFailed = !!error;
+            completePublication(p);
+          });
+          if (publication === p && p.packetId === undefined) {
+            settlePublication(p, publishFailure('dependency', true)); // No offline/library queue accepted.
+          }
+        } catch {
+          settlePublication(p, publishFailure('dependency', p.invoked));
+        } finally {
+          dispatching = false;
+          if (volume && p.callbackDone && publication === p) {
+            completePublication(p);
+          }
+        }
+      });
+    } catch {
+      dispatching = false;
+      return Promise.resolve(publishFailure('invalid-input'));
+    }
+  }
   return {
     getStatus: () => ({ ...status, ...(status.error ? { error: { ...status.error } } : {}) }),
     close: () => finish({ kind: 'closed' }),
-    publishPlayback(routeId, action, requestOptions = {}): Promise<PlaybackPublishResult> {
-      let signal: AbortSignal | undefined;
+    publishPlayback(routeId, action, options = {}) {
+      return publish(routeId, action, options);
+    },
+    publishVolume(request) {
       try {
-        if (!text(routeId) || !['play', 'pause'].includes(action) || !requestOptions
-          || typeof requestOptions !== 'object' || Array.isArray(requestOptions)) {
+        if (!request || !Object.isFrozen(request) || !Number.isInteger(request.level) || request.level < 1 || request.level > 12
+          || !Number.isFinite(request.deadline) || request.deadline < 0 || request.deadline > Number.MAX_SAFE_INTEGER
+          || !(request.signal instanceof AbortSignal)) {
           return Promise.resolve(publishFailure('invalid-input'));
         }
-        signal = requestOptions.signal;
-        if (signal !== undefined && !(signal instanceof AbortSignal)) {
-          return Promise.resolve(publishFailure('invalid-input'));
-        }
-        if (signal?.aborted) {
-          return Promise.resolve(publishFailure('cancelled'));
-        }
-        if (!active()) {
-          return Promise.resolve(publishFailure('closed'));
-        }
-        if (status.phase !== 'ready' || !client?.connected) {
-          return Promise.resolve(publishFailure('not-ready'));
-        }
-        const topic = playbackTopics.get(routeId);
-        if (!topic) {
-          return Promise.resolve(publishFailure('not-authorised'));
-        }
-        if (publication || dispatching || settling || usedPublishIds.size >= 65535) {
-          return Promise.resolve(publishFailure('capacity'));
-        }
-        const payload = action === 'play' ? '{"action":"start"}' : '{"action":"pause"}';
-        if (Buffer.byteLength(payload) > COMMAND_PAYLOAD_LIMIT) {
-          return Promise.resolve(publishFailure('invalid-input'));
-        }
-        const owner = client;
-        dispatching = true;
-        return new Promise<PlaybackPublishResult>(done => {
-          const p: Publication = { topic, payload, owner, resolve: done, deadline: 0,
-            invoked: false, callbackDone: false, callbackFailed: false };
-          try {
-            // Install ownership before clock/scheduler/signal seams can reenter.
-            publication = p;
-            p.deadline = now().monotonicMs + PUBLISH_ACK_MS;
-            if (publication !== p) {
-              return;
-            }
-            const abort = (): void => settlePublication(p, publishFailure('cancelled', p.invoked));
-            p.removeAbort = () => signal?.removeEventListener('abort', abort);
-            signal?.addEventListener('abort', abort, { once: true });
-            if (publication !== p) {
-              p.removeAbort(); return;
-            }
-            if (signal?.aborted) {
-              abort();
-            }
-            if (publication !== p) {
-              return;
-            }
-            armPublication(p);
-            if (!publicationCurrent(p)) {
-              return;
-            }
-            p.invoked = true; // Calling the library makes downstream delivery uncertain, even if it throws.
-            owner.publish(topic, payload, { qos: 1, retain: false, properties: { messageExpiryInterval: PLAYBACK_EXPIRY_SECONDS } }, error => {
-              if (publication !== p || p.callbackDone) {
-                return;
-              }
-              p.callbackDone = true; p.callbackFailed = !!error;
-              completePublication(p);
-            });
-            if (publication === p && p.packetId === undefined) {
-              settlePublication(p, publishFailure('dependency', true)); // No offline/library queue accepted.
-            }
-          } catch {
-            settlePublication(p, publishFailure('dependency', p.invoked));
-          } finally {
-            dispatching = false;
-          }
-        });
+        return publish(request.grant.routeId, 'volume', request, request);
       } catch {
-        dispatching = false;
         return Promise.resolve(publishFailure('invalid-input'));
       }
     },
@@ -660,11 +719,19 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
       }
       // Claim single-use ownership before input getters or injected clock callbacks can reenter.
       connectCalled = true;
+      let accessToken: string;
       try {
-        if (!credentials || !text(credentials.uuid) || typeof credentials.accessToken !== 'string'
-          || !/^[\x21-\x7e]+$/u.test(credentials.accessToken) || credentials.accessToken.length > 65535
+        account = credentials.uuid;
+        accessToken = credentials.accessToken;
+        if (!text(account) || typeof accessToken !== 'string'
+          || !/^[\x21-\x7e]+$/u.test(accessToken) || accessToken.length > 65535
           || !Array.isArray(routes) || routes.length < 1 || routes.length > 100
           || !requestOptions || (requestOptions.signal !== undefined && !(requestOptions.signal instanceof AbortSignal))) {
+          throw safeError('invalid-input');
+        }
+        volumeChannel = requestOptions.volume;
+        if (volumeChannel && (!Object.isFrozen(volumeChannel) || !(volumeChannel.owner instanceof VolumeAuthority)
+          || typeof volumeChannel.current !== 'function' || typeof volumeChannel.invoking !== 'function')) {
           throw safeError('invalid-input');
         }
         const ids = new Set<string>();
@@ -685,6 +752,9 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
           }
           ids.add(routeId);
           macs.add(mac);
+          if (volumeChannel) {
+            volumeRoutes.set(routeId, mac);
+          }
           commandRoutes.set(routeId, 'external/toniebox/' + mac + '/app-control/playback');
           for (const suffix of SUFFIXES) {
             const topic = 'external/toniebox/' + mac + '/' + suffix;
@@ -752,7 +822,7 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
           client = (options.clientFactory ?? ((build, config) => new MqttClient(build, config)))(builder, {
             manualConnect: true, protocolVersion: 5, clean: true, reconnectPeriod: 0, resubscribe: false,
             reconnectOnConnackError: false, queueQoSZero: false, keepalive: 60,
-            clientId: 'hb-' + randomUUID(), username: credentials.uuid, password: credentials.accessToken,
+            clientId: 'hb-' + randomUUID(), username: account, password: accessToken,
             connectTimeout: 20000, log: () => undefined,
             properties: { sessionExpiryInterval: 0, maximumPacketSize: PACKET_LIMIT, topicAliasMaximum: 0 },
           });
@@ -761,7 +831,7 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
             client = undefined;
             return;
           }
-          if (playbackTopics.size) {
+          if (playbackTopics.size || volumeChannel) {
             client.on('packetsend', onPacketSend);
             client.on('packetreceive', onPacketReceive);
           }

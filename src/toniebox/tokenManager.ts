@@ -555,6 +555,12 @@ class AccountTokenManager implements TokenManager {
     });
   }
 
+  isCurrentRevision(revision: number): boolean {
+    const status = this.getStatus();
+    return this.#pair?.revision === revision && (status.access === 'usable' || status.access === 'expiring')
+      && status.renewal !== 'attention-required' && status.renewal !== 'stopped';
+  }
+
   getStatus(): TokenManagerStatus {
     const now = this.#stopped ? undefined : this.#time();
     if (now) {

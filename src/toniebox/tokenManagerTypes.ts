@@ -74,6 +74,8 @@ export interface TokenManager {
   getAccessToken(options?: { readonly signal?: AbortSignal }): Promise<RevisionAccessTokenResult>;
   /** No requests. Returned metadata contains no credentials or token values. */
   getStatus(): TokenManagerStatus;
+  /** Synchronous authority check independent of deferred credential observer delivery. */
+  isCurrentRevision(revision: number): boolean;
   /** Deferred, coalesced, observational only. Reset/stop and abort unsubscribe permanently. */
   observeCredentials(observer: (snapshot: CredentialSnapshot) => void,
     options?: { readonly signal?: AbortSignal }): () => void;

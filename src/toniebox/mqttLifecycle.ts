@@ -1,5 +1,8 @@
 import { performance } from 'node:perf_hooks';
 
+import { VolumeAuthority } from './volumeGrant.js';
+import type { VolumeGrant, VolumeLevel } from './routingTypes.js';
+import type { VolumeChannel, VolumePublication } from './mqttTransportTypes.js';
 import { createMqttTransport } from './mqttTransport.js';
 import type { MqttMessage, MqttStatus, MqttTransport, PlaybackAction, PlaybackPublishFailure, PlaybackPublishResult } from './mqttTransportTypes.js';
 import type { CredentialSnapshot, TokenManagerFailureKind, TokenManagerStatus } from './tokenManagerTypes.js';
@@ -47,6 +50,7 @@ interface Attempt {
   session?: number;
 }
 interface Publication {
+  volume?: VolumePublication;
   readonly controller: AbortController;
   readonly resolve: (result: PlaybackPublishResult) => void;
   invoked: boolean;
@@ -182,19 +186,58 @@ class AccountMqttLifecycle implements MqttLifecycle {
   }
   publishPlayback(routeId: string, action: PlaybackAction,
     options: { readonly session: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult> {
+    return this.#publish(routeId, action, options);
+  }
+  publishVolume(grant: VolumeGrant, level: VolumeLevel,
+    options: { readonly session: number; readonly deadline: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult> {
+    try {
+      if (!object(options) || !Number.isInteger(level) || level < 1 || level > 12) {
+        return Promise.resolve(publishFailure('invalid-input'));
+      }
+      return this.#publish(grant.routeId, 'volume', options, { grant, level, deadline: options.deadline });
+    } catch {
+      return Promise.resolve(publishFailure('invalid-input'));
+    }
+  }
+  #volumeCurrent(attempt: Attempt, request: VolumePublication): boolean {
+    const revision = attempt.revision;
+    return revision !== undefined && this.#options.tokenProvider.isCurrentRevision(revision) === true
+      && this.#publication?.volume === request && this.#current(attempt) && this.#status.phase === 'ready'
+      && attempt.session === request.session && revision >= this.#desired && !request.signal.aborted
+      && !!VolumeAuthority.signal(this.#options.volume, request.grant, request.level, request.session);
+  }
+  #volumeChannel(attempt: Attempt, owner: VolumeAuthority): VolumeChannel {
+    return Object.freeze({
+      owner,
+      current: (request: VolumePublication) => this.#volumeCurrent(attempt, request),
+      invoking: (request: VolumePublication) => {
+        const p = this.#publication;
+        // Credential lifetime can elapse during the transport's deadline and tracing checks.
+        if (!p || p.volume !== request || p.invoked || !this.#volumeCurrent(attempt, request)) {
+          return false;
+        }
+        p.invoked = true;
+        return true;
+      },
+    });
+  }
+  #publish(routeId: string, action: PlaybackAction | 'volume',
+    options: { readonly session: number; readonly signal?: AbortSignal },
+    volume?: Pick<VolumePublication, 'grant' | 'level' | 'deadline'>): Promise<PlaybackPublishResult> {
     try {
       if (!object(options)) {
         return Promise.resolve(publishFailure('invalid-input'));
       }
       const { session, signal } = options;
-      if (!text(routeId) || (action !== 'play' && action !== 'pause')
+      if (!text(routeId) || (!volume && action !== 'play' && action !== 'pause')
         || !revision(session) || (signal !== undefined && !(signal instanceof AbortSignal))) {
         return Promise.resolve(publishFailure('invalid-input'));
       }
       if (signal?.aborted) {
         return Promise.resolve(publishFailure('cancelled'));
       }
-      if (!this.#options.playbackRouteIds?.includes(routeId)) {
+      const revoked = volume && VolumeAuthority.signal(this.#options.volume, volume.grant, volume.level, session);
+      if (volume ? !revoked : !this.#options.playbackRouteIds?.includes(routeId)) {
         return Promise.resolve(publishFailure('not-authorised'));
       }
       const attempt = this.#attempt;
@@ -211,34 +254,57 @@ class AccountMqttLifecycle implements MqttLifecycle {
         this.#publication = p;
         try {
           const abort = (): void => this.#settlePublication(p, publishFailure('cancelled', p.invoked));
-          p.cleanup = () => signal?.removeEventListener('abort', abort);
+          p.cleanup = () => {
+            signal?.removeEventListener('abort', abort);
+            revoked?.removeEventListener('abort', abort);
+          };
+          revoked?.addEventListener('abort', abort, { once: true });
           signal?.addEventListener('abort', abort, { once: true });
           if (this.#publication !== p) {
             cancel(p.cleanup); return;
           }
-          if (signal?.aborted) {
+          if (signal?.aborted || revoked?.aborted) {
             abort(); return;
           }
-          const transport = attempt!.transport, publish = transport?.publishPlayback;
-          if (typeof publish !== 'function') {
-            throw new Error('Invalid publisher');
-          }
+          const transport = attempt!.transport;
+          const publish = volume ? undefined : transport?.publishPlayback;
           if (!ready() || !this.#permitted() || !ready() || this.#publication !== p) {
             this.#settlePublication(p, publishFailure('interrupted', p.invoked)); return;
           }
-          p.invoked = true;
-          const pending = publish.call(transport, routeId, action, { signal: p.controller.signal });
+          let pending: Promise<PlaybackPublishResult>;
+          if (volume) {
+            const now = this.#now();
+            if (now === undefined || !duration(volume.deadline) || volume.deadline - now > 5000 || volume.deadline <= now) {
+              this.#settlePublication(p, publishFailure(now !== undefined && volume.deadline <= now ? 'timeout' : 'invalid-input'));
+              return;
+            }
+            p.volume = Object.freeze({ ...volume, deadline: Math.min(volume.deadline, now + 3000), session, signal: p.controller.signal });
+            if (!this.#volumeCurrent(attempt!, p.volume)) {
+              this.#settlePublication(p, publishFailure('not-authorised')); return;
+            }
+            pending = transport!.publishVolume(p.volume);
+          } else {
+            if (typeof publish !== 'function' || action === 'volume') {
+              throw new Error('Invalid publisher');
+            }
+            p.invoked = true;
+            pending = publish.call(transport, routeId, action, { signal: p.controller.signal });
+          }
           void Promise.resolve(pending).then(raw => {
             if (this.#publication !== p) {
               return;
             }
             const result = playbackPublishResult(raw);
-            if (!ready() || !this.#permitted() || !ready()) {
-              this.#settlePublication(p, publishFailure('interrupted', true));
+            if (!ready() || !this.#permitted() || !ready() || (p.volume && !this.#volumeCurrent(attempt!, p.volume))) {
+              this.#settlePublication(p, publishFailure('interrupted', p.invoked));
+            } else if (p.volume && (this.#now() ?? Infinity) >= p.volume.deadline) {
+              this.#settlePublication(p, publishFailure('timeout', p.invoked));
+            } else if (!result || (p.volume && (result.ok ? !p.invoked : p.invoked && result.delivery === 'not-dispatched'))) {
+              this.#settlePublication(p, publishFailure('dependency', p.invoked));
             } else {
-              this.#settlePublication(p, result ?? publishFailure('dependency', true));
+              this.#settlePublication(p, result);
             }
-          }).catch(() => this.#settlePublication(p, publishFailure('dependency', true)));
+          }).catch(() => this.#settlePublication(p, publishFailure('dependency', p.invoked)));
         } catch {
           this.#settlePublication(p, publishFailure('dependency', p.invoked));
         }
@@ -306,6 +372,10 @@ class AccountMqttLifecycle implements MqttLifecycle {
         throw new Error('Invalid credential observation');
       }
       this.#desired = Math.max(this.#desired, version ?? 0);
+      if (this.#publication?.volume && (this.#desired > (this.#attempt?.revision ?? 0)
+        || snapshot.status.access === 'expired' || snapshot.status.access === 'unavailable')) {
+        this.#cancelPublication();
+      }
       if (this.#permitted()) {
         this.#kick();
       } else {
@@ -693,6 +763,10 @@ class AccountMqttLifecycle implements MqttLifecycle {
     let transport: MqttTransport | undefined;
     try {
       transport = (this.#options.transportFactory ?? createMqttTransport)({
+        // Use the coordinator's monotonic time origin for both layers of an absolute deadline.
+        ...(this.#options.volume ? {
+          clock: { now: () => ({ monotonicMs: this.#clock.now(), wallMs: Date.now() }) }, scheduler: this.#scheduler,
+        } : {}),
         onStatus: status => this.#onStatus(attempt, status),
         onMessage: message => this.#onMessage(attempt, message),
       });
@@ -742,6 +816,7 @@ class AccountMqttLifecycle implements MqttLifecycle {
       attempt.connecting = true;
       const pending = transport.connect(
         { uuid: this.#options.accountUuid, accessToken }, this.#options.routes, { signal: attempt.controller.signal,
+          ...(this.#options.volume ? { volume: this.#volumeChannel(attempt, this.#options.volume) } : {}),
           ...(this.#options.playbackRouteIds?.length ? { playbackRouteIds: this.#options.playbackRouteIds } : {}) },
       );
       void Promise.resolve(pending).then(result => {
@@ -920,6 +995,7 @@ export function createMqttLifecycle(options: MqttLifecycleOptions): MqttLifecycl
   try {
     if (!options || typeof options.tokenProvider?.getAccessToken !== 'function'
       || typeof options.tokenProvider.getStatus !== 'function' || typeof options.tokenProvider.observeCredentials !== 'function'
+      || (options.volume !== undefined && (!(options.volume instanceof VolumeAuthority) || typeof options.tokenProvider.isCurrentRevision !== 'function'))
       || !text(options.accountUuid)
       || !(options.contextSignal instanceof AbortSignal) || typeof options.onMessage !== 'function'
       || (options.onStatus !== undefined && typeof options.onStatus !== 'function')

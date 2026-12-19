@@ -1,6 +1,7 @@
 import { CommissioningObserver } from './commissioning.js';
 import { performance } from 'node:perf_hooks';
 import { createAuthClient } from './authClient.js';
+import { capturePermissions, VolumeAuthority } from './volumeGrant.js';
 import { createTokenManager } from './tokenManager.js';
 import { createDiscoveryClient } from './discoveryClient.js';
 import { createDiscoveryRunner } from './discoveryRunner.js';
@@ -72,6 +73,7 @@ interface Slot {
   plan: ApprovedRoutePlan;
   state: BackendState;
   lifecycle?: MqttLifecycle;
+  volume?: VolumeAuthority;
   status: MqttLifecycleStatus;
 }
 const commandFailure = (reason: PlaybackRequestFailure, invoked = false): PlaybackRequestResult =>
@@ -140,7 +142,8 @@ class Coordinator implements AccountCoordinator {
   #status: CoordinatorStatus = { phase: 'not-configured', discovery: 'never', authority: 'none', devices: 0, connections: [] };
 
   constructor(options: AccountCoordinatorOptions) {
-    this.#options = { ...options };
+    const { volumePermissions, ...rest } = options;
+    this.#options = { ...rest, volumePermissions: capturePermissions(volumePermissions) };
     if (typeof options.onCommissioning === 'function') {
       this.#commissioning = new CommissioningObserver(options.onCommissioning);
     }
@@ -457,6 +460,7 @@ class Coordinator implements AccountCoordinator {
   }
   #close(slot: Slot): void {
     slot.active = false;
+    slot.volume?.refresh();
     this.#cancelCommands('invalidated', slot);
     slot.state.invalidate();
     quiet(() => slot.lifecycle?.stop());
@@ -475,7 +479,7 @@ class Coordinator implements AccountCoordinator {
     const operation = c.operation; c.operation = undefined;
     operation?.resolve(fail(reason));
     for (const slot of this.#slots(c)) {
-      slot.active = false; slot.state.invalidate();
+      slot.active = false; slot.volume?.refresh(); slot.state.invalidate();
     }
     c.controller.abort();
     quiet(() => c.runner?.stop());
@@ -535,13 +539,14 @@ class Coordinator implements AccountCoordinator {
       const c: Context = { key: Symbol(), controller: new AbortController(), experiments: new Map(), shutdown: new Map(), started: false };
       this.#context = c;
       this.#commissioning?.reset();
-      if (this.#commissioning || this.#options.enablePlaybackCommands === true) {
+      if (this.#commissioning || this.#options.enablePlaybackCommands === true || this.#options.volumePermissions?.length) {
         let grantKey = '';
         this.#tokens.observeCredentials(snapshot => {
           if (!this.#current(c)) {
             return;
           }
           if (snapshot.status.renewal === 'attention-required' || snapshot.status.renewal === 'stopped') {
+            c.production?.volume?.refresh();
             this.#cancelCommands('invalidated');
           }
           const grant = snapshot.grant;
@@ -635,7 +640,9 @@ class Coordinator implements AccountCoordinator {
         shutdown.add(r.routeId);
       }
     }
-    return slot.state.setVolumeInventory(qualified, shutdown);
+    const changed = slot.state.setVolumeInventory(qualified, shutdown);
+    slot.volume?.refresh(slot.status.session);
+    return changed;
   }
 
   #install(c: Context, plan: ApprovedRoutePlan, qualified: ReadonlyMap<string, VolumeCapability> = new Map()): Slot {
@@ -651,11 +658,16 @@ class Coordinator implements AccountCoordinator {
     }
     this.#volumeInventory(c, slot, qualified);
     const live = (): boolean => this.#current(c) && slot.active;
+    if (plan.lane === 'production' && this.#options.volumePermissions?.length) {
+      slot.volume = new VolumeAuthority(plan, state, this.#options.volumePermissions,
+        () => live() && c.production === slot && !this.#changing && this.#status.authority === 'current');
+    }
     let previouslyReady = false;
     let diagnosticTransition: object = {};
     let diagnosticKey = '';
     const lifecycle = (this.#options.lifecycleFactory ?? createMqttLifecycle)({
       tokenProvider: this.#tokens, accountUuid: plan.accountUuid, routes: plan.routes, contextSignal: c.controller.signal,
+      ...(slot.volume ? { volume: slot.volume } : {}),
       ...(this.#options.enablePlaybackCommands === true && plan.lane === 'production'
         ? { playbackRouteIds: plan.routes.filter(playbackEligible).map(route => route.routeId) } : {}),
       clock: { now: () => this.#now() }, scheduler: this.#options.scheduler,
@@ -674,6 +686,7 @@ class Coordinator implements AccountCoordinator {
           }
           const newSession = status.phase === 'ready' && slot.status.session !== status.session;
           slot.status = status;
+          slot.volume?.refresh(status.session);
           for (const p of [...this.#commands.values()]) {
             if (p.slot === slot && (status.phase !== 'ready' || status.session !== p.session)) {
               this.#settleCommand(p, commandFailure('interrupted', p.invoked));
