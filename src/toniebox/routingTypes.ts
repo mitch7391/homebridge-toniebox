@@ -100,7 +100,7 @@ export interface VolumeCapability {
 
 export type VolumeLevel = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
 
-/** Future trusted grant. No grant is constructed or delivered to transport by the observation layer. */
+/** Private, session-scoped permission issued only for an explicitly authorised owner. */
 export interface VolumeGrant {
   readonly context: symbol;
   readonly ownerGeneration: number;

@@ -1,4 +1,6 @@
 import type { MqttFailure, MqttMessage, MqttRoute, MqttTransport, MqttTransportOptions, PlaybackAction, PlaybackPublishResult } from './mqttTransportTypes.js';
+import type { VolumeAuthority } from './volumeGrant.js';
+import type { VolumeGrant, VolumeLevel } from './routingTypes.js';
 import type { TokenManager, TokenManagerFailureKind } from './tokenManagerTypes.js';
 
 export interface MqttLifecycleFailure {
@@ -22,7 +24,8 @@ export interface MqttLifecycleStatus {
 }
 export interface MqttSessionMessage extends MqttMessage { readonly session: number }
 export interface MqttLifecycleOptions {
-  readonly tokenProvider: Pick<TokenManager, 'getAccessToken' | 'getStatus' | 'observeCredentials'>;
+  readonly tokenProvider: Pick<TokenManager, 'getAccessToken' | 'getStatus' | 'observeCredentials' | 'isCurrentRevision'>;
+  readonly volume?: VolumeAuthority;
   readonly accountUuid: string;
   /** Coordinator-approved authority, copied at construction. Never inferred from discovery. */
   readonly routes: readonly MqttRoute[];
@@ -34,7 +37,7 @@ export interface MqttLifecycleOptions {
   readonly onMessage: (message: MqttSessionMessage) => void;
   readonly onStatus?: (status: MqttLifecycleStatus) => void;
   /** Must return a fresh, inert, single-use 5A transport. Callbacks begin only in connect(). */
-  readonly transportFactory?: (options: Pick<MqttTransportOptions, 'onMessage' | 'onStatus'>) => MqttTransport;
+  readonly transportFactory?: (options: Pick<MqttTransportOptions, 'onMessage' | 'onStatus' | 'clock' | 'scheduler'>) => MqttTransport;
   readonly clock?: { now(): number };
   /** Asynchronous one-shot; cancellation is idempotent. Default timer is unreferenced. */
   readonly scheduler?: { schedule(callback: () => void, delayMs: number): () => void };
@@ -48,6 +51,9 @@ export interface MqttLifecycle {
   /** Broker outcome only. The required session prevents reuse of retired delivery authority. */
   publishPlayback(routeId: string, action: PlaybackAction,
     options: { readonly session: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult>;
+  /** Private broker-only boundary. Deadline is absolute in the coordinator's monotonic clock domain. */
+  publishVolume(grant: VolumeGrant, level: VolumeLevel,
+    options: { readonly session: number; readonly deadline: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult>;
   /** Terminal, prompt, idempotent. Never stops or clears the shared token provider. */
   stop(): void;
 }

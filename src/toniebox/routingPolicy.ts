@@ -205,7 +205,7 @@ export function validRoutePlan(value: ApprovedRoutePlan): boolean {
   return size <= 65536;
 }
 
-const normalSpeaker: VolumeCapability = Object.freeze({
+export const normalSpeaker: VolumeCapability = Object.freeze({
   product: 'tb2', generation: 'tng', family: 'toniebox-2', protocol: 'ici-seven-state-topics', profile: 'normal-speaker',
 });
 

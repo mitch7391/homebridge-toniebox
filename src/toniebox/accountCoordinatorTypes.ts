@@ -67,6 +67,8 @@ export type PlaybackRequestResult = { readonly ok: true; readonly outcome: 'alre
   readonly ok: false; readonly reason: PlaybackRequestFailure; readonly delivery: 'not-dispatched' | 'uncertain';
 };
 export interface AccountCoordinatorOptions {
+  /** Trusted internal transport authorisation only. Absent in ordinary Homebridge operation. */
+  readonly volumePermissions?: readonly import('./volumeGrant.js').VolumePermission[];
   /** Trusted internal integration opt-in only. Normal Homebridge construction remains read-only. */
   readonly enablePlaybackCommands?: boolean;
   /** Deferred passive internal observer. Exceptions/rejections are contained; no timers or I/O. */

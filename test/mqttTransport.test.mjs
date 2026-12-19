@@ -106,9 +106,9 @@ function fixture(t, extras = {}) {
     },
   };
 }
-test('construction is inert and exposes only the guarded playback publishing API', t => {
+test('construction is inert and exposes only guarded Playback and Volume publishing APIs', t => {
   const f = fixture(t);
-  assert.deepEqual(Object.keys(f.transport).sort(), ['close', 'connect', 'getStatus', 'publishPlayback']);
+  assert.deepEqual(Object.keys(f.transport).sort(), ['close', 'connect', 'getStatus', 'publishPlayback', 'publishVolume']);
   assert.equal(f.client, undefined);
   assert.equal(f.jobs.size, 0);
 });
@@ -1566,3 +1566,552 @@ for (const mode of ['properties-throw', 'expiry-throw', 'expiry-close', 'read-on
     assert.doesNotMatch(JSON.stringify([result, f.transport.getStatus()]), /SYNTHETIC|external\/|action|token|password/i);
   });
 }
+
+// C.2 exercises the actual account, token, lifecycle, transport and MQTT.js boundaries.
+// Only discovery, credentials, time and the remote end of the Duplex are synthetic.
+const permission = (patch = {}) => ({
+  ...routes[0], accountUuid: credentials.uuid, householdId: 'SYNTHETIC_HOUSE', levels: [4, 6], ...patch,
+});
+const second = permission({ routeId: 'SYNTHETIC_OTHER', macAddress: 'SYNTHETIC-OTHER', levels: [1, 12] });
+async function volumeFixture(t, { permissions = [permission()], playback = false, policy, mutate, both = false } = {}) {
+  const { createAccountCoordinator } = await import('../dist/toniebox/accountCoordinator.js');
+  const { createMqttLifecycle } = await import('../dist/toniebox/mqttLifecycle.js');
+  const { createTokenManager } = await import('../dist/toniebox/tokenManager.js');
+  const prototype = Object.getPrototypeOf(createTokenManager({ authClient: { login() {}, refresh() {} } }));
+  let subscriptions = 0;
+  const observe = prototype.observeCredentials;
+  t.mock.method(prototype, 'observeCredentials', function (...args) {
+    subscriptions++;
+    return observe.apply(this, args);
+  });
+  let time = 0, scheduled, refreshFailure = false, renewalOffline = false, step = 0, phase = 0;
+  const jobs = new Set(), wires = [], lanes = [], calls = [];
+  const clock = { now() {
+    const sample = { monotonicMs: time, wallMs: 1800000000000 + (phase || step ? Math.floor(time + phase) : time) };
+    time += step;
+    return sample;
+  } };
+  const scheduler = { schedule(callback, delay) {
+    const job = { callback, at: time + delay }; jobs.add(job);
+    const hook = scheduled; scheduled = undefined; hook?.();
+    return () => jobs.delete(job);
+  } };
+  const ok = value => ({ ok: true, value, diagnostics: { rejectedEntries: 0, degradedEntries: 0,
+    duplicateEntries: 0, ambiguousRoutingEntries: 0, continuationDetected: false } });
+  const tokens = accessToken => ({ ok: true, tokens: {
+    accessToken, tokenType: 'Bearer', expiresInSeconds: 300, refreshToken: 'SYNTHETIC_REFRESH',
+  } });
+  const box = p => ({ id: p.routeId, macAddress: p.macAddress, product: 'tb2', generation: 'tng', features: ['playbackControls'] });
+  const boxes = [box(permission())];
+  if (both) {
+    boxes.push(box(second));
+  }
+  const c = createAccountCoordinator({
+    volumePermissions: permissions, enablePlaybackCommands: playback, policy, clock, scheduler,
+    authClient: {
+      login: async () => renewalOffline ? { ok: false, error: { kind: 'transport' } } : tokens('SYNTHETIC_A'),
+      refresh: async () => renewalOffline ? { ok: false, error: { kind: 'transport' } } : refreshFailure
+        ? { ok: false, error: { kind: 'http', status: 429 } } : tokens('SYNTHETIC_B'),
+    },
+    discoveryClient: {
+      getAccount: async () => {
+        calls.push('account'); return ok({ id: credentials.uuid, identitySource: 'uuid' });
+      },
+      getHouseholds: async () => {
+        calls.push('houses'); return ok([{ id: permission().householdId }]);
+      },
+      getTonieboxes: async () => {
+        calls.push('boxes'); return ok(boxes);
+      },
+    },
+    lifecycleFactory: options => {
+      const lifecycle = createMqttLifecycle({ ...options, jitter: () => 0.5, transportFactory: callbacks => {
+        const socket = new SyntheticSocket();
+        const wire = { socket, commands: () => socket.sent.filter(p => p.cmd === 'publish') };
+        wires.push(wire);
+        socket.respond = p => {
+          if (p.cmd === 'connect') {
+            queueMicrotask(() => socket.receive({ cmd: 'connack', reasonCode: 0, sessionPresent: false }));
+          } else if (p.cmd === 'subscribe') {
+            acceptSubscriptions(socket, p);
+          }
+        };
+        wire.transport = createMqttTransport({ clock, scheduler, ...callbacks, streamFactory: () => createWebSocketStream(socket),
+          clientFactory: (builder, config) => {
+            wire.client = new MqttClient(builder, config); return wire.client;
+          } });
+        return wire.transport;
+      } });
+      lanes.push({ options, lifecycle });
+      return lifecycle;
+    },
+  });
+  t.after(async () => {
+    c.stop(); await flush();
+    assert.equal(jobs.size, 0);
+    assert.ok(wires.every(wire => wire.socket.readyState === 3));
+  });
+  mutate?.();
+  assert.equal(c.setCredentials({ username: 'SYNTHETIC_USER', password: 'SYNTHETIC_PASS' }).ok, true);
+  c.start(); await c.discover(); await flush();
+  const lane = () => lanes.at(-1).lifecycle;
+  const grant = (id = routes[0].routeId) => lanes.at(-1).options.volume?.get(id);
+  const session = () => lane().getStatus().session;
+  assert.equal(session(), 1);
+  return {
+    c, wires, lanes, jobs, calls, boxes, subscriptions, grant, session, lane,
+    wire: () => wires.at(-1),
+    volume: (level = 4, g = grant(), options = {}) => lane().publishVolume(g, level, { session: session(), deadline: time + 5000, ...options }),
+    playback: () => lane().publishPlayback(routes[0].routeId, 'play', { session: session() }),
+    ack(code = 0, wire = wires.at(-1), id = wire.commands().at(-1).messageId) {
+      wire.socket.receive({ cmd: 'puback', messageId: id, reasonCode: code });
+    },
+    onSchedule(fn) {
+      scheduled = fn;
+    },
+    offlineRenewal() {
+      renewalOffline = true;
+    },
+    tick(interval, wallPhase) {
+      step = interval; phase = wallPhase;
+    },
+    failRefresh() {
+      refreshFailure = true;
+    },
+    advance(ms, fire = true) {
+      time += ms;
+      for (const job of [...jobs]) {
+        if (fire && job.at <= time && jobs.delete(job)) {
+          job.callback();
+        }
+      }
+    },
+  };
+}
+
+test('C2 malformed permissions fail at trusted construction', async () => {
+  const { createAccountCoordinator } = await import('../dist/toniebox/accountCoordinator.js');
+  const bad = [null, {}, [permission(), permission()], [permission({ profile: 'other' })],
+    [permission({ accountUuid: '' })], [permission({ macAddress: 'lower' })],
+    ...[[], [4, 4], [0], [13], [4.2], [NaN], [Infinity], ['4'], {}, Object.assign(Array(3), { 0: 4, 2: 6 })].map(levels => [permission({ levels })])];
+  for (const volumePermissions of bad) {
+    assert.throws(() => createAccountCoordinator({ volumePermissions }), /Invalid account coordinator options/);
+  }
+});
+
+for (const [volume, playback] of [[true, false], [true, true], [false, true], [false, false]]) {
+  test('C2 credential observers and isolated permissions volume=' + volume + ' playback=' + playback, async t => {
+    const f = await volumeFixture(t, { permissions: volume ? [permission()] : [], playback });
+    assert.equal(f.subscriptions, volume || playback ? 2 : 1);
+    assert.equal(!!f.grant(), volume);
+    assert.equal(f.c.requestVolume, undefined);
+    assert.equal(f.c.publishVolume, undefined);
+    assert.equal(f.wires.length, 1);
+    assert.deepEqual(f.calls, ['account', 'houses', 'boxes']);
+    if (!volume) {
+      assert.deepEqual(await f.volume(4, permission()), publishFailed('not-authorised'));
+    }
+    if (!playback) {
+      assert.deepEqual(await f.playback(), publishFailed('not-authorised'));
+    }
+    assert.equal(f.wire().commands().length, 0);
+  });
+}
+
+test('C2 immutable captured levels, owner identity, profile and grant provenance', async t => {
+  const row = permission(), permissions = [row];
+  const f = await volumeFixture(t, { permissions, mutate() {
+    row.levels[0] = 9; row.macAddress = 'OTHER'; permissions.length = 0;
+  } });
+  const grant = f.grant();
+  assert.ok(Object.isFrozen(grant) && Object.isFrozen(grant.levels) && Object.isFrozen(grant.capability));
+  assert.deepEqual(grant.levels, [4, 6]);
+  assert.equal(grant.ownerGeneration, f.c.getDevice(grant.routeId).volume.ownerGeneration);
+  assert.equal(grant.capability, f.c.getVolumeCapability(grant.routeId));
+  assert.throws(() => {
+    grant.capability.profile = 'other';
+  }, TypeError);
+  assert.throws(() => grant.levels.push(5), TypeError);
+  for (const patch of [{}, { accountUuid: 'OTHER' }, { routeId: 'OTHER' }, { householdId: 'OTHER' }, { macAddress: 'OTHER' },
+    { ownerGeneration: grant.ownerGeneration + 1 }, { context: Symbol() }, { capability: { ...grant.capability, product: 'other' } }]) {
+    assert.deepEqual(await f.volume(4, Object.freeze({ ...grant, ...patch })), publishFailed('not-authorised'));
+  }
+  for (const level of [null, 0, 13, Infinity, NaN, 4.1, '4', { level: 4 }]) {
+    assert.deepEqual(await f.volume(level), publishFailed('invalid-input'));
+  }
+  for (const level of [1, 5, 9, 12]) {
+    assert.deepEqual(await f.volume(level), publishFailed('not-authorised'));
+  }
+  assert.deepEqual(await f.volume(4, grant, { session: 99 }), publishFailed('not-authorised'));
+  const forged = Object.freeze({ grant, session: 1, level: 4, deadline: 5000, signal: new AbortController().signal });
+  assert.deepEqual(await f.wire().transport.publishVolume(forged), publishFailed('not-authorised'));
+  assert.equal(f.wire().commands().length, 0);
+});
+
+for (const key of ['routeId', 'macAddress', 'householdId', 'accountUuid']) {
+  test('C2 current route must independently match permission ' + key, async t => {
+    const f = await volumeFixture(t, { permissions: [permission({ [key]: 'OTHER' })] });
+    assert.equal(f.grant(), undefined);
+    assert.deepEqual(await f.volume(4, permission()), publishFailed('not-authorised'));
+    assert.equal(f.wire().commands().length, 0);
+  });
+}
+
+for (const [level, code] of [[4, 0], [6, 16], [4, 135]]) {
+  test('C2 actual MQTT.js Volume packet and broker result ' + code, async t => {
+    const f = await volumeFixture(t), wire = f.wire();
+    const result = f.volume(level, f.grant(), { topic: 'WRONG', payload: 'WRONG' });
+    await flush();
+    assert.equal(wire.commands().length, 1);
+    const [p] = wire.commands();
+    assert.equal(p.topic, 'external/toniebox/SYNTHETIC-MAC/app-control/volume');
+    assert.equal(p.payload.toString(), JSON.stringify({ level }));
+    assert.equal(p.qos, 1); assert.equal(p.retain, false); assert.equal(p.dup, false);
+    assert.deepEqual(p.properties, { messageExpiryInterval: 3 });
+    assert.equal(wire.client.options.reconnectPeriod, 0);
+    assert.equal(wire.socket.sent.filter(p => p.cmd === 'subscribe').length, 1);
+    assert.equal(wire.socket.sent.find(p => p.cmd === 'subscribe').subscriptions.length, 7);
+    f.ack(code);
+    assert.deepEqual(await result, code === 135 ? publishFailed('broker-refused', 'uncertain') : brokerAccepted);
+    assert.equal(wire.commands().length, 1);
+    assert.equal(f.c.getDevice(routes[0].routeId).volume.livePairOrder, undefined);
+  });
+}
+
+test('C2 shared account capacity, exact target subset, reentrant completion and late ownership', async t => {
+  const f = await volumeFixture(t, { playback: true, both: true, permissions: [permission(), second] });
+  const first = f.volume(), other = f.grant(second.routeId);
+  assert.deepEqual(await f.playback(), publishFailed('capacity'));
+  assert.deepEqual(await f.volume(1, other), publishFailed('capacity'));
+  assert.deepEqual(await f.volume(4, other), publishFailed('not-authorised'));
+  const next = first.then(() => f.playback());
+  await flush();
+  const oldId = f.wire().commands()[0].messageId;
+  f.ack(); assert.deepEqual(await first, brokerAccepted); await flush();
+  f.ack(0, f.wire(), oldId); await flush();
+  assert.deepEqual(await f.volume(), publishFailed('capacity'));
+  f.ack(); assert.deepEqual(await next, brokerAccepted);
+  for (const level of [1, 12]) {
+    const command = f.volume(level, other);
+    await flush();
+    const packet = f.wire().commands().at(-1);
+    assert.equal(packet.topic, 'external/toniebox/SYNTHETIC-OTHER/app-control/volume');
+    assert.equal(packet.payload.toString(), JSON.stringify({ level }));
+    f.ack(); assert.deepEqual(await command, brokerAccepted);
+  }
+  assert.equal(f.wires.length, 1);
+  assert.equal(f.wire().commands().length, 4);
+});
+
+test('C2 invalid absolute deadlines and expiry during scheduler installation never invoke publish', async t => {
+  const f = await volumeFixture(t);
+  for (const deadline of [undefined, NaN, Infinity, '5', -1, 5001, 0]) {
+    const result = await f.volume(4, f.grant(), { deadline });
+    assert.equal(result.delivery, 'not-dispatched');
+  }
+  f.onSchedule(() => f.advance(30, false));
+  assert.deepEqual(await f.volume(4, f.grant(), { deadline: 30 }), publishFailed('timeout'));
+  assert.equal(f.wire().commands().length, 0);
+  const ok = f.volume(); await flush(); f.ack(); assert.deepEqual(await ok, brokerAccepted);
+});
+
+for (const budget of [27, 5000]) {
+  test('C2 missing and wrong PUBACK bounded by remaining budget ' + budget, async t => {
+    const f = await volumeFixture(t);
+    const p = f.volume(4, f.grant(), { deadline: budget });
+    const limit = Math.min(3000, budget);
+    const timer = [...f.jobs].find(j => j.at === limit);
+    assert.ok(timer);
+    await flush();
+    const id = f.wire().commands()[0].messageId;
+    f.ack(0, f.wire(), id === 1 ? 2 : 1); await flush();
+    f.advance(limit - 1);
+    assert.deepEqual(await f.volume(), publishFailed('capacity'));
+    f.advance(1);
+    assert.deepEqual(await p, publishFailed('timeout', 'uncertain'));
+    const q = f.volume(6); await flush();
+    timer.callback(); f.ack(0, f.wire(), id); await flush();
+    assert.deepEqual(await f.volume(), publishFailed('capacity'));
+    f.ack(); assert.deepEqual(await q, brokerAccepted);
+    assert.equal(f.wire().commands().length, 2);
+  });
+}
+
+test('C2 PUBACK at exact deadline cannot succeed ahead of timer delivery', async t => {
+  const f = await volumeFixture(t), p = f.volume(4, f.grant(), { deadline: 50 });
+  await flush(); f.advance(50, false); f.ack();
+  assert.deepEqual(await p, publishFailed('timeout', 'uncertain'));
+  assert.equal(f.wire().commands().length, 1);
+});
+
+for (const mode of ['throw', 'callback-error', 'bad-dup', 'contradiction', 'late-callback', 'duplicates', 'no-packet']) {
+  test('C2 client boundary ' + mode, async t => {
+    const f = await volumeFixture(t), client = f.wire().client;
+    let invocations = 0, completions = 0, done;
+    client.publish = (topic, payload, options, callback) => {
+      invocations++; done = callback;
+      if (mode === 'throw') {
+        throw new Error('synthetic');
+      }
+      if (mode === 'no-packet') {
+        return client;
+      }
+      const messageId = 124;
+      client.emit('packetsend', { cmd: 'publish', messageId, topic, payload, ...options, dup: mode === 'bad-dup' });
+      const ack = reasonCode => client.emit('packetreceive', { cmd: 'puback', messageId, reasonCode });
+      ack(16);
+      if (mode === 'contradiction') {
+        ack(135);
+      }
+      if (mode !== 'late-callback') {
+        callback(mode === 'callback-error' ? new Error('synthetic') : null);
+      }
+      if (mode === 'duplicates') {
+        callback(null); ack(16);
+      }
+      return client;
+    };
+    const p = f.volume().then(value => {
+      completions++; return value;
+    });
+    if (mode === 'late-callback') {
+      f.advance(3001, false); done(null);
+    }
+    const result = await p;
+    if (mode === 'duplicates') {
+      assert.deepEqual(result, brokerAccepted);
+    } else {
+      assert.equal(result.delivery, 'uncertain');
+      assert.equal(result.ok, false);
+    }
+    done(null); await flush();
+    assert.equal(completions, 1); assert.equal(invocations, 1);
+    assert.equal(f.wire().commands().length, 0);
+  });
+}
+
+for (const action of ['credentials', 'withdraw', 'stop', 'abort']) {
+  for (const before of [true, false]) {
+    test('C2 ' + action + ' ' + (before ? 'before invocation' : 'after invocation'), async t => {
+      const f = await volumeFixture(t), wire = f.wire(), controller = new AbortController();
+      const original = f.grant();
+      const revoke = () => {
+        if (action === 'credentials') {
+          f.c.setCredentials({ username: 'NEXT_USER', password: 'OTHER' });
+        } else if (action === 'withdraw') {
+          f.c.setPolicy({ rules: [] });
+        } else if (action === 'abort') {
+          controller.abort();
+        } else {
+          f.c.stop();
+        }
+      };
+      if (before) {
+        f.onSchedule(revoke);
+      }
+      const p = f.volume(4, original, { signal: controller.signal });
+      if (!before) {
+        await flush(); revoke();
+      }
+      const result = await p;
+      assert.equal(result.delivery, before ? 'not-dispatched' : 'uncertain');
+      assert.equal(wire.commands().length, before ? 0 : 1);
+      if (!before) {
+        wire.client.emit('packetreceive', { cmd: 'puback', messageId: wire.commands()[0].messageId, reasonCode: 0 });
+      }
+      if (action === 'withdraw') {
+        assert.equal(f.grant(), undefined);
+        await f.c.discover(); await flush();
+        assert.equal(f.wires.length, 1);
+        assert.notEqual(f.grant(), original);
+        assert.deepEqual(await f.volume(4, original), publishFailed('not-authorised'));
+      }
+      if (action === 'withdraw' || action === 'abort') {
+        const next = f.volume(6); await flush(); f.ack(); assert.deepEqual(await next, brokerAccepted);
+      }
+    });
+  }
+}
+
+test('C2 capability withdrawal despite current legacy routing invalidates the old grant', async t => {
+  const policy = { rules: [{ product: 'tb2', generation: 'tng', family: 'toniebox-2', decision: 'validated',
+    protocol: 'ici-seven-state-topics', evidence: 'SYNTHETIC', requiredFeatures: ['stateOnly'] }] };
+  const f = await volumeFixture(t, { policy, playback: true }), old = f.grant();
+  const p = f.volume(); await flush();
+  f.boxes[0].features.push('stateOnly'); await f.c.discover();
+  assert.equal((await p).delivery, 'uncertain');
+  assert.equal(f.c.getProductionInventory().authority, 'current');
+  assert.equal(f.grant(), undefined);
+  assert.deepEqual(await f.volume(4, old), publishFailed('not-authorised'));
+  f.boxes[0].features.pop(); await f.c.discover();
+  assert.ok(f.grant()); assert.notEqual(f.grant(), old);
+  f.boxes[0].generation = undefined; await f.c.discover();
+  assert.equal(f.c.getProductionInventory().authority, 'last-known');
+  assert.equal(f.grant(), undefined);
+  assert.equal(f.wires.length, 1);
+  assert.equal(f.wire().commands().length, 1);
+});
+
+test('C2 owner replacement cannot transfer a grant even if the new session number is reused', async t => {
+  const f = await volumeFixture(t), original = f.grant(), first = f.wire();
+  const p = f.volume(); await flush();
+  f.boxes.push({ id: second.routeId, macAddress: second.macAddress, product: 'tb2', generation: 'tng', features: ['playbackControls'] });
+  await f.c.discover(); await flush();
+  assert.equal((await p).delivery, 'uncertain');
+  assert.equal(f.session(), 1);
+  assert.notEqual(f.grant().ownerGeneration, original.ownerGeneration);
+  assert.deepEqual(await f.volume(4, original), publishFailed('not-authorised'));
+  assert.equal(first.commands().length, 1);
+  assert.equal(f.wire().commands().length, 0);
+});
+
+for (const fail of [false, true]) {
+  test('C2 Volume-only credential rotation or terminal denial, failed=' + fail, async t => {
+    const f = await volumeFixture(t), first = f.wire(), original = f.grant();
+    f.advance(239999);
+    const p = f.volume(); await flush();
+    if (fail) {
+      f.failRefresh();
+    }
+    f.advance(1); await flush();
+    assert.equal((await p).delivery, 'uncertain');
+    first.client.emit('packetreceive', { cmd: 'puback', messageId: first.commands()[0].messageId, reasonCode: 0 });
+    assert.deepEqual(await f.volume(4, original), publishFailed('not-authorised'));
+    assert.equal(first.commands().length, 1);
+    if (fail) {
+      assert.equal(f.wires.length, 1);
+      assert.equal(f.grant(), undefined);
+    } else {
+      assert.equal(f.session(), 2);
+      assert.equal(f.wires.length, 2);
+      assert.equal(f.wire().commands().length, 0);
+      const next = f.volume(); await flush(); f.ack(); assert.deepEqual(await next, brokerAccepted);
+    }
+  });
+}
+
+test('C2 transport loss retires capacity and cannot replay into a new session', async t => {
+  const f = await volumeFixture(t), wire = f.wire(), grant = f.grant();
+  const pending = f.volume(); await flush();
+  const id = wire.commands()[0].messageId;
+  wire.client.emit('close'); await flush();
+  assert.equal((await pending).delivery, 'uncertain');
+  assert.equal(f.grant(), undefined);
+  assert.equal(f.lane().getStatus().phase, 'waiting-retry');
+  f.advance(10000); await flush();
+  assert.equal(f.session(), 2); assert.equal(f.wires.length, 2);
+  assert.deepEqual(await f.volume(4, grant), publishFailed('not-authorised'));
+  assert.equal(f.wire().commands().length, 0);
+  const next = f.volume(6); await flush();
+  wire.client.emit('packetreceive', { cmd: 'puback', messageId: id, reasonCode: 0 });
+  assert.deepEqual(await f.volume(), publishFailed('capacity'));
+  f.ack(); assert.deepEqual(await next, brokerAccepted);
+  assert.equal(f.wire().commands().length, 1);
+});
+
+test('C2 reentrant permission loss in the MQTT publish getter prevents invocation', async t => {
+  const f = await volumeFixture(t);
+  let called = 0;
+  Object.defineProperty(f.wire().client, 'publish', { get() {
+    f.c.setPolicy();
+    return () => {
+      called++;
+    };
+  } });
+  assert.equal((await f.volume()).delivery, 'not-dispatched');
+  assert.equal(called, 0);
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('C2 cancellation in MQTT.js packetsend cannot claim retraction', async t => {
+  const f = await volumeFixture(t), wire = f.wire(), controller = new AbortController();
+  wire.client.once('packetsend', () => controller.abort());
+  const pending = f.volume(4, f.grant(), { signal: controller.signal });
+  assert.deepEqual(await pending, publishFailed('cancelled', 'uncertain'));
+  await flush(); assert.equal(wire.commands().length, 1);
+  f.advance(5000); await flush(); assert.equal(wire.commands().length, 1);
+});
+
+test('C2 permission denied on unsupported generation despite a supplied state-topic rule', async t => {
+  const f = await volumeFixture(t, { policy: { rules: [{ product: 'tb2', generation: 'other', family: 'toniebox-2',
+    decision: 'validated', protocol: 'ici-seven-state-topics', evidence: 'SYNTHETIC' }] } });
+  const previous = f.grant();
+  f.boxes[0].generation = 'other'; await f.c.discover(); await flush();
+  assert.equal(f.grant(), undefined);
+  assert.equal(f.c.getProductionInventory().authority, 'current');
+  assert.deepEqual(await f.volume(4, previous), publishFailed('not-authorised'));
+  assert.ok(f.wires.every(wire => wire.commands().length === 0));
+});
+
+test('C2 caller cannot reuse a captured transport handoff after settlement', async t => {
+  const f = await volumeFixture(t), wire = f.wire();
+  let captured;
+  const send = wire.transport.publishVolume;
+  wire.transport.publishVolume = request => {
+    captured = request; return send(request);
+  };
+  const first = f.volume(); await flush(); f.ack(); assert.deepEqual(await first, brokerAccepted);
+  assert.ok(Object.isFrozen(captured)); assert.ok(captured.signal.aborted);
+  assert.equal((await send(captured)).delivery, 'not-dispatched');
+  assert.equal((await send(Object.freeze({ ...captured, signal: new AbortController().signal }))).delivery, 'not-dispatched');
+  assert.equal(wire.commands().length, 1);
+});
+
+test('C2 synchronous credential check blocks publication before the deferred observer runs', async t => {
+  const f = await volumeFixture(t), wire = f.wire();
+  const provider = f.lanes[0].options.tokenProvider;
+  assert.equal(provider.isCurrentRevision(1), true);
+  f.onSchedule(() => f.advance(300000, false));
+  assert.equal((await f.volume()).delivery, 'not-dispatched');
+  assert.equal(provider.isCurrentRevision(1), false);
+  assert.equal(wire.commands().length, 0);
+});
+
+for (const [mode, start, phase] of [['elapsed', 299999, 0], ['wall', 299998.5, 0.5], ['valid', 299990, 0]]) {
+  test('C2 IR01 elapsed time at final publication check: ' + mode, async t => {
+    const f = await volumeFixture(t), wire = f.wire(), provider = f.lanes[0].options.tokenProvider;
+    f.offlineRenewal();
+    f.advance(240000); await flush(); // Refresh fails, access still valid.
+    f.advance(30000); await flush(); // Recovery login fails, retry beyond expiry.
+    f.tick(0, phase);
+    f.advance(start - 270000); await flush();
+    assert.equal(provider.getStatus().renewal, 'backoff');
+    assert.equal(provider.getStatus().access, 'expiring');
+    assert.equal(provider.isCurrentRevision(1), true);
+    assert.equal(f.lane().getStatus().phase, 'ready');
+    assert.equal(f.session(), 1);
+    const checks = t.mock.method(provider, 'isCurrentRevision');
+    const publish = t.mock.method(wire.client, 'publish');
+    // Eight samples through the original final authority check, then the
+    // transport deadline sample. No timer, observer or application hook runs.
+    f.tick(0.125, phase);
+    const pending = f.volume();
+    const revisions = checks.mock.calls.map(call => call.result);
+    await flush();
+    if (mode === 'valid') {
+      assert.equal(publish.mock.callCount(), 1);
+      assert.equal(wire.commands().length, 1);
+      f.ack();
+      assert.deepEqual(await pending, brokerAccepted);
+      return;
+    }
+    const result = await pending;
+    t.diagnostic(JSON.stringify({ mode, revisions, calls: publish.mock.callCount(), packets: wire.commands().length, result }));
+    assert.equal(provider.getStatus().access, 'expired');
+    assert.equal(publish.mock.callCount(), 0);
+    assert.equal(wire.commands().length, 0);
+    assert.equal(result.delivery, 'not-dispatched');
+  });
+}
+
+test('C2 IR01 preserves the final deadline check with valid credentials', async t => {
+  const f = await volumeFixture(t), wire = f.wire();
+  const publish = t.mock.method(wire.client, 'publish');
+  f.tick(0.125, 0);
+  const result = await f.volume(4, f.grant(), { deadline: 1 });
+  await flush();
+  t.diagnostic(JSON.stringify({ calls: publish.mock.callCount(), packets: wire.commands().length, result }));
+  assert.equal(publish.mock.callCount(), 0);
+  assert.equal(wire.commands().length, 0);
+  assert.deepEqual(result, publishFailed('timeout'));
+});
