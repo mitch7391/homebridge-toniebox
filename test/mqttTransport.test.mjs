@@ -2115,3 +2115,563 @@ test('C2 IR01 preserves the final deadline check with valid credentials', async 
   assert.equal(wire.commands().length, 0);
   assert.deepEqual(result, publishFailed('timeout'));
 });
+
+// D1 uses the C2 fixture and real production path. Most receipts enter at MQTT.js's
+// synchronous message event so several observations can precede the next microtask.
+const speaker = { speaker: { output: true }, connected: [] };
+const lowPair = { level: 4, hardwarePercentage: 22 };
+const highPair = { level: 6, hardwarePercentage: 40 };
+const main = permission();
+const other = { ...second, levels: [4, 6] };
+const bothSpeakers = { both: true, permissions: [main, other] };
+const confirmed = { ok: true, outcome: 'confirmed' };
+const satisfied = { ok: true, outcome: 'already-satisfied' };
+const denied = (reason, delivery = 'not-dispatched', acknowledged = false) => ({ ok: false, reason, delivery, acknowledged });
+async function speakerFixture(t, options, initialise = true) {
+  const f = await volumeFixture(t, options);
+  const send = (suffix, value, flags = {}, route = main, wire = f.wire()) => {
+    wire.client.emit('message', 'external/toniebox/' + route.macAddress + '/' + suffix,
+      Buffer.from(JSON.stringify(value)), { qos: 1, retain: false, dup: false, ...flags });
+  };
+  const online = (onlineState = 'connected', flags, route) => send('online-state', { onlineState }, flags, route);
+  const output = (value = speaker, flags, route) => send('metrics/headphones', value, flags, route);
+  const read = (value = lowPair, flags, route) => send('volume/state', value, flags, route);
+  const ready = (route = main, flags) => {
+    online('connected', flags, route); output(speaker, flags, route);
+  };
+  if (initialise) {
+    ready();
+  }
+  const request = (percentage = 25, opts, target = main) => f.c.requestSpeakerVolume(target, percentage, opts);
+  const ack = async (code = 16) => {
+    await flush(); f.ack(code); await flush();
+  };
+  return { ...f, send, online, output, read, ready, request, accept: ack };
+}
+
+test('D1 all discrete speaker targets, floor intervals and invalid inputs', async () => {
+  const { mapVolume } = await import('../dist/toniebox/volumeCommand.js');
+  const values = [6, 8, 14, 22, 30, 40, 50, 60, 70, 80, 90, 100];
+  for (let p = 6; p <= 100; p++) {
+    const level = values.filter(v => v <= p).length;
+    assert.deepEqual(mapVolume(p), { level, percentage: values[level - 1] });
+  }
+  for (const bad of [-1, 0, 1, 2, 3, 4, 5, 6.01, 99.99, 101, Infinity, -Infinity, NaN, true, null, undefined, '22', {}, [40]]) {
+    assert.equal(mapVolume(bad), undefined);
+  }
+});
+
+test('D1 internal opt-in absent under Playback-only construction', async t => {
+  const f = await volumeFixture(t, { playback: true, permissions: [] });
+  assert.equal(f.c.requestSpeakerVolume, undefined);
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('D1 validates target, signal and percentage then checks permission without substitution', async t => {
+  const f = await speakerFixture(t);
+  for (const v of [null, '25', NaN, Infinity, -1, 0, 5, 25.1, 101]) {
+    assert.deepEqual(await f.request(v), denied('invalid-input'));
+  }
+  assert.deepEqual(await f.request(25, { signal: {} }), denied('invalid-input'));
+  assert.deepEqual(await f.request(25, { signal: globalThis.AbortSignal.abort() }), denied('cancelled'));
+  for (const field of ['accountUuid', 'routeId', 'macAddress']) {
+    assert.deepEqual(await f.request(25, {}, { ...main, [field]: 'OTHER' }), denied('not-authorised'));
+  }
+  f.read({ level: 5, hardwarePercentage: 30 });
+  for (const v of [6, 21, 30, 39, 50, 70, 99, 100]) {
+    assert.deepEqual(await f.request(v), denied('not-authorised'));
+  }
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('D1 genuine MQTT ingress, absolute request without previous reading, mapped packet, ACK then physical evidence', async t => {
+  const f = await speakerFixture(t, {}, false);
+  f.ready(main, { retain: true });
+  const wire = f.wire();
+  let settled = false;
+  const p = f.request(29).then(result => {
+    settled = true; return result;
+  });
+  await f.accept();
+  assert.equal(settled, false);
+  assert.equal(wire.commands().length, 1);
+  const [sent] = wire.commands();
+  assert.equal(sent.topic, 'external/toniebox/SYNTHETIC-MAC/app-control/volume');
+  assert.equal(sent.payload.toString(), '{"level":4}');
+  assert.deepEqual([sent.qos, sent.retain, sent.dup, sent.properties.messageExpiryInterval], [1, false, false, 3]);
+  wire.socket.receive({ cmd: 'publish', topic, payload: Buffer.from(JSON.stringify(lowPair)), qos: 1, messageId: 91, retain: false, dup: false });
+  await flush();
+  assert.deepEqual(await p, confirmed);
+  assert.deepEqual(await f.request(25), satisfied);
+  assert.equal(wire.commands().length, 1);
+});
+
+test('D1 eligible live pair before ACK is provisional and duplicate receipts do not renew it', async t => {
+  const f = await speakerFixture(t);
+  const p = f.request(40);
+  f.read(highPair);
+  const order = f.c.getDevice(main.routeId).volume.livePairOrder;
+  f.read(highPair, { dup: true });
+  assert.equal(f.c.getDevice(main.routeId).volume.livePairOrder, order);
+  await flush(); assert.deepEqual(await f.request(40), denied('busy'));
+  assert.equal(f.wire().commands()[0].payload.toString(), '{"level":6}');
+  await f.accept(0); assert.deepEqual(await p, confirmed);
+});
+
+test('D1 partial, unknown, contradictory and headphone output fail closed', async t => {
+  const f = await speakerFixture(t, {}, false);
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  f.online();
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  for (const value of [{ speaker: { output: true } }, { connected: [] }, { ...speaker, connected: [{}] },
+    { speaker: { output: false }, connected: [] }, {}]) {
+    f.output(value); assert.deepEqual(await f.request(), denied('insufficient-state'));
+  }
+  f.output(); f.online('unknown');
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('D1 shutdown rejects retained wake and duplicate output, live output may precede connected', async t => {
+  const f = await speakerFixture(t);
+  f.read(); f.online('offline'); f.online();
+  f.output(speaker, { retain: true }); f.output(speaker, { dup: true });
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  f.online('offline'); f.output();
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  f.online();
+  const p = f.request();
+  await f.accept(); f.read(); assert.deepEqual(await p, confirmed);
+});
+
+for (const scenario of ['retained', 'partial', 'level-only', 'fraction', 'unexpected level', 'malformed', 'pre-context', 'duplicate']) {
+  test('D1 no stale or manufactured suppression: ' + scenario, async t => {
+    const f = await speakerFixture(t, {}, false);
+    if (scenario === 'pre-context') {
+      f.read();
+    }
+    f.ready();
+    if (scenario === 'retained') {
+      f.read(lowPair, { retain: true });
+    } else if (scenario === 'partial') {
+      f.read(); f.read({ hardwarePercentage: 22 });
+    } else if (scenario === 'level-only') {
+      f.read(); f.read({ level: 4 });
+    } else if (scenario === 'fraction') {
+      f.read({ ...lowPair, hardwarePercentage: 22.1 });
+      assert.equal(f.c.getDevice(main.routeId).volume.percentage, 22.1);
+    } else if (scenario === 'unexpected level') {
+      f.read({ level: 9, hardwarePercentage: 71 });
+      assert.equal(f.c.getDevice(main.routeId).volume.percentage, 71);
+      f.read({ level: 5, hardwarePercentage: 22 });
+    } else if (scenario === 'malformed') {
+      f.read(); f.read({});
+    } else if (scenario === 'duplicate') {
+      f.read(lowPair, { dup: true });
+    }
+    const p = f.request();
+    await f.accept(); assert.equal(f.wire().commands().length, 1);
+    f.read(); assert.deepEqual(await p, confirmed);
+  });
+}
+
+for (const scenario of ['opposing', 'percentage-only', 'level-only', 'unexpected percentage', 'malformed', 'contradictory DUP',
+  'headphones', 'offline', 'output malformed', 'partial before pair', 'repeat malformed']) {
+  test('D1 no rescue after synchronous invalidation: ' + scenario, async t => {
+    const f = await speakerFixture(t);
+    if (scenario === 'repeat malformed') {
+      f.read({});
+    }
+    const p = f.request();
+    await flush();
+    const wire = f.wire(), id = wire.commands()[0].messageId;
+    if (!['partial before pair', 'repeat malformed'].includes(scenario)) {
+      f.read();
+    }
+    switch (scenario) {
+    case 'opposing': f.read(highPair); break;
+    case 'level-only': f.read({ level: 4 }); break;
+    case 'unexpected percentage': f.read({ ...lowPair, hardwarePercentage: 23 }); break;
+    case 'malformed':
+    case 'repeat malformed': f.read({}); break;
+    case 'contradictory DUP': f.read(highPair, { dup: true }); break;
+    case 'headphones': f.output({ ...speaker, connected: [{}] }); break;
+    case 'offline': f.online('offline'); break;
+    case 'output malformed': f.output({}); break;
+    default: f.read({ hardwarePercentage: 22 });
+    }
+    f.ready(); f.read();
+    assert.deepEqual(await p, denied('invalidated', 'uncertain'));
+    f.ack(16, wire, id); await flush(); f.advance(10000);
+    assert.equal(wire.commands().length, 1);
+    assert.deepEqual(await f.request(), satisfied);
+  });
+}
+
+test('D1 device held through feedback, shared publisher released at broker completion', async t => {
+  const f = await speakerFixture(t, { ...bothSpeakers, playback: true });
+  f.ready(other);
+  f.send('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: true });
+  const first = f.request();
+  assert.deepEqual(await f.request(40), denied('busy'));
+  assert.deepEqual(await f.request(40, {}, other), denied('busy'));
+  assert.deepEqual(await f.c.requestPlayback(main, 'play'), publishFailed('busy'));
+  await f.accept();
+  assert.deepEqual(await f.c.requestPlayback(main, 'play'), publishFailed('busy'));
+  const next = f.request(40, {}, other);
+  await f.accept();
+  f.read(highPair, {}, other);
+  assert.deepEqual(await next, confirmed);
+  assert.deepEqual(await f.request(), denied('busy'));
+  f.read(); assert.deepEqual(await first, confirmed);
+  const play = f.c.requestPlayback(main, 'play');
+  await f.accept();
+  assert.deepEqual(await f.request(), denied('busy'));
+  f.send('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: false });
+  assert.deepEqual(await play, confirmed);
+  assert.equal(f.wire().commands().length, 3);
+});
+
+test('D1 retained, duplicate, pre-invocation and unrelated receipts cannot confirm', async t => {
+  const f = await speakerFixture(t, bothSpeakers);
+  f.ready(other);
+  // Install matching state during preparation, before the lifecycle marks MQTT invocation.
+  f.onSchedule(() => f.read());
+  const p = f.request();
+  await f.accept();
+  f.read(lowPair, { dup: true });
+  f.read(lowPair, { retain: true });
+  f.read(lowPair, {}, other);
+  f.send('metrics/battery', { percent: 20, status: 'charging' });
+  assert.deepEqual(await f.request(), denied('busy'));
+  f.read(); assert.deepEqual(await p, confirmed);
+});
+
+test('D1 accepted retained pair during confirmation cannot confirm an unknown baseline', async t => {
+  const f = await speakerFixture(t);
+  const p = f.request();
+  f.read(lowPair, { retain: true }); await f.accept();
+  assert.equal(f.c.getDevice(main.routeId).volume.livePairOrder, undefined);
+  assert.deepEqual(await f.request(), denied('busy'));
+  f.read(); assert.deepEqual(await p, confirmed);
+});
+
+test('D1 uncertainty blocks old evidence through non-dispatch, fresh independent evidence resolves it', async t => {
+  const f = await speakerFixture(t, bothSpeakers);
+  f.ready(other); f.read();
+  const first = f.request(40);
+  await f.accept(135);
+  assert.deepEqual(await first, denied('broker-refused', 'uncertain'));
+  f.read(lowPair, { dup: true });
+  const blocker = f.request(40, {}, other);
+  assert.deepEqual(await f.request(22), denied('busy'));
+  await f.accept(); f.read(highPair, {}, other);
+  assert.deepEqual(await blocker, confirmed);
+  const retryByUser = f.request(22);
+  await flush();
+  assert.equal(f.wire().commands().length, 3);
+  await f.accept(135);
+  assert.deepEqual(await retryByUser, denied('broker-refused', 'uncertain'));
+  f.read(); assert.deepEqual(await f.request(), satisfied);
+  assert.equal(f.wire().commands().length, 3);
+});
+
+test('D1 capacity denial alone does not taint live suppression on another device', async t => {
+  const f = await speakerFixture(t, bothSpeakers);
+  f.ready(other); f.read();
+  const first = f.request(40, {}, other);
+  assert.deepEqual(await f.request(40), denied('busy'));
+  assert.deepEqual(await f.request(), satisfied);
+  await f.accept(); f.read(highPair, {}, other); assert.deepEqual(await first, confirmed);
+  assert.equal(f.wire().commands().length, 1);
+});
+
+test('D1 provisional match cannot suppress after missing broker acknowledgement', async t => {
+  const f = await speakerFixture(t);
+  const p = f.request(); f.read(); await flush();
+  const old = f.wire().commands()[0].messageId;
+  f.advance(3000);
+  assert.deepEqual(await p, denied('timeout', 'uncertain'));
+  const next = f.request(); await flush();
+  f.ack(16, f.wire(), old); await flush();
+  assert.equal(f.wire().commands().length, 2);
+  f.read(); assert.deepEqual(await f.request(), denied('busy'));
+  await f.accept(); assert.deepEqual(await next, confirmed);
+  assert.deepEqual(await f.request(), satisfied);
+});
+
+test('D1 absolute budget includes validation, ACK and physical confirmation', async t => {
+  const f = await speakerFixture(t);
+  const target = { ...main, get routeId() {
+    f.advance(2500, false); return main.routeId;
+  } };
+  const publish = t.mock.method(f.lane(), 'publishVolume');
+  const p = f.request(25, {}, target);
+  assert.equal(publish.mock.calls[0].arguments[2].deadline, 5000);
+  assert.equal([...f.jobs].filter(j => j.at === 5000).length, 2);
+  f.advance(2499, false);
+  await f.accept();
+  f.advance(1, false); f.read();
+  assert.deepEqual(await p, denied('timeout', 'uncertain', true));
+  assert.equal(f.wire().commands().length, 1);
+});
+
+test('D1 deadline before handoff, timer expiry and late feedback cannot resurrect a result', async t => {
+  const f = await speakerFixture(t);
+  f.onSchedule(() => f.advance(5000, false));
+  assert.deepEqual(await f.request(), denied('timeout'));
+  assert.equal(f.wire().commands().length, 0);
+  const p = f.request(); await f.accept();
+  f.advance(5000);
+  assert.deepEqual(await p, denied('timeout', 'uncertain', true));
+  f.read(); await flush(); f.advance(10000);
+  assert.equal(f.wire().commands().length, 1);
+  assert.deepEqual(await f.request(), satisfied);
+});
+
+test('D1 before invocation cancellation is definitive and cleanup blocks reentrant admission', async t => {
+  const f = await speakerFixture(t);
+  const controller = new AbortController();
+  let nested;
+  f.onSchedule(() => {
+    nested = f.request(); controller.abort();
+  });
+  assert.deepEqual(await f.request(25, { signal: controller.signal }), denied('cancelled'));
+  assert.deepEqual(await nested, denied('busy'));
+  assert.equal(f.wire().commands().length, 0);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  const p = f.request(); await f.accept(); f.read(); assert.deepEqual(await p, confirmed);
+});
+
+test('D1 synchronous packetsend cancellation sees invocation, earlier completion cannot release a newer owner', async t => {
+  const f = await speakerFixture(t);
+  f.read();
+  const controller = new AbortController();
+  f.wire().client.once('packetsend', () => controller.abort());
+  const p = f.request(40, { signal: controller.signal });
+  const q = f.request();
+  assert.deepEqual(await p, denied('cancelled', 'uncertain'));
+  await flush();
+  assert.equal(f.wire().commands().length, 2);
+  assert.deepEqual(await f.request(), denied('busy'));
+  await f.accept(); f.read(); assert.deepEqual(await q, confirmed);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+});
+
+test('D1 obsolete timer, abort and rejection cannot erase newer uncertainty', async t => {
+  const f = await speakerFixture(t);
+  const controller = new AbortController();
+  f.read();
+  const p = f.request(40, { signal: controller.signal });
+  const obsolete = [...f.jobs].find(j => j.at === 5000);
+  await f.accept(); controller.abort();
+  assert.deepEqual(await p, denied('cancelled', 'uncertain', true));
+  const q = f.request(22);
+  obsolete.callback(); await f.accept(135);
+  assert.deepEqual(await q, denied('broker-refused', 'uncertain'));
+  obsolete.callback();
+  const last = f.request();
+  await f.accept(); f.read(); assert.deepEqual(await last, confirmed);
+  assert.equal(f.wire().commands().length, 3);
+});
+
+test('D1 revoke and replace the same numbered backend while awaiting feedback', async t => {
+  const f = await speakerFixture(t);
+  const old = f.lanes[0], p = f.request(); await f.accept();
+  f.boxes.push({ id: other.routeId, macAddress: other.macAddress, product: 'tb2', generation: 'tng', features: ['playbackControls'] });
+  await f.c.discover(); await flush();
+  assert.equal(f.wires.length, 2);
+  assert.notEqual(f.lanes.at(-1), old);
+  assert.deepEqual(await p, denied('invalidated', 'uncertain', true));
+  assert.equal(f.session(), 1);
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  f.ready();
+  const next = f.request(); await f.accept();
+  const message = { session: 1, routeId: main.routeId, topic, payload: Buffer.from(JSON.stringify(lowPair)),
+    receivedAtMs: 0, retained: false, qos: 1, duplicate: false };
+  old.options.onMessage(message);
+  f.lanes.at(-1).options.onMessage({ ...message, session: 2 });
+  assert.deepEqual(await f.request(), denied('busy'));
+  f.read(); assert.deepEqual(await next, confirmed);
+});
+
+test('D1 missed wake across replacement preserves shutdown until live output', async t => {
+  const f = await speakerFixture(t);
+  f.online('offline');
+  f.advance(240000); await flush(); assert.equal(f.session(), 2);
+  f.ready(main, { retain: true });
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  f.output();
+  const p = f.request(); await f.accept(); f.read(); assert.deepEqual(await p, confirmed);
+});
+
+test('D1 current compatibility withdrawal despite retained routing, recovery requires new speaker context', async t => {
+  const f = await speakerFixture(t, { playback: true });
+  const p = f.request(); await f.accept();
+  f.boxes[0].generation = undefined; await f.c.discover(); await flush();
+  assert.deepEqual(await p, denied('invalidated', 'uncertain', true));
+  assert.equal(f.grant(), undefined);
+  assert.deepEqual(await f.request(), denied('not-authorised'));
+  f.boxes[0].generation = 'tng'; await f.c.discover(); await flush();
+  assert.deepEqual(await f.request(), denied('insufficient-state'));
+  f.ready(); f.read();
+  assert.deepEqual(await f.request(), satisfied);
+});
+
+for (const mode of ['rotate', 'denied', 'disconnect', 'clear', 'stop', 'owner', 'policy']) {
+  test('D1 no post-ACK success after ' + mode, async t => {
+    const f = await speakerFixture(t);
+    if (mode === 'rotate' || mode === 'denied') {
+      f.advance(239999);
+    }
+    const p = f.request(); await f.accept();
+    switch (mode) {
+    case 'rotate': f.advance(1); break;
+    case 'denied': f.failRefresh(); f.advance(1); break;
+    case 'disconnect': f.wire().client.emit('close'); break;
+    case 'clear': f.c.clear(); break;
+    case 'stop': f.c.stop(); break;
+    case 'owner': f.c.setCredentials({ username: 'REPLACEMENT', password: 'SYNTHETIC' }); break;
+    case 'policy': f.c.setPolicy(); break;
+    }
+    await flush();
+    const result = await p;
+    assert.equal(result.ok, false);
+    assert.equal(result.acknowledged, true);
+    assert.equal(result.delivery, 'uncertain');
+    assert.equal(f.wires.reduce((sum, w) => sum + w.commands().length, 0), 1);
+  });
+}
+
+test('D1 credential expiry with timers deferred blocks confirmation and exact suppression', async t => {
+  const f = await speakerFixture(t);
+  f.offlineRenewal(); f.advance(240000); await flush(); f.advance(30000); await flush();
+  f.advance(29999); await flush();
+  const p = f.request(); await f.accept(); f.advance(1, false);
+  f.read();
+  assert.deepEqual(await p, denied('invalidated', 'uncertain', true));
+  assert.deepEqual(await f.request(), denied('invalidated'));
+  assert.equal(f.wire().commands().length, 1);
+});
+
+test('D1 independent compatibility excludes state-only routes even with Playback permission', async t => {
+  const policy = { rules: [{ product: 'tb2', generation: 'tng', family: 'toniebox-2',
+    decision: 'validated', protocol: 'ici-seven-state-topics', evidence: 'SYNTHETIC' }] };
+  const f = await speakerFixture(t, { playback: true, policy });
+  f.read();
+  assert.equal(f.c.getVolumeCapability(main.routeId), undefined);
+  assert.deepEqual(await f.request(), denied('not-authorised'));
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('D1 actual final transport preparation cannot contribute confirmation evidence', async t => {
+  const f = await speakerFixture(t);
+  // The command timer is followed by the C2 ACK timer. A reading already accepted
+  // by that boundary must not be mistaken for feedback from a later publication.
+  f.onSchedule(() => f.onSchedule(() => f.read()));
+  const p = f.request(); await f.accept();
+  assert.ok(f.c.getDevice(main.routeId).volume.livePairOrder);
+  f.advance(5000);
+  assert.deepEqual(await p, denied('timeout', 'uncertain', true));
+  assert.equal(f.wire().commands().length, 1);
+});
+
+test('D1 explicit cancellation before transport invocation preserves a preceding live pair', async t => {
+  const f = await speakerFixture(t);
+  f.read();
+  const controller = new AbortController();
+  f.onSchedule(() => f.onSchedule(() => controller.abort()));
+  assert.deepEqual(await f.request(40, { signal: controller.signal }), denied('cancelled'));
+  assert.deepEqual(await f.request(), satisfied);
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('D1 late ACK after the remaining budget cannot rescue provisional feedback', async t => {
+  const f = await speakerFixture(t);
+  f.onSchedule(() => f.advance(3500, false));
+  const p = f.request();
+  await flush(); f.read();
+  f.advance(1500, false); await f.accept();
+  assert.deepEqual(await p, denied('timeout', 'uncertain'));
+  assert.equal(f.wire().commands().length, 1);
+});
+
+test('D1 cleanup and callback reentry preserve exactly one new generation', async t => {
+  const f = await speakerFixture(t);
+  const count = f.jobs.size;
+  const controller = new AbortController();
+  let completions = 0;
+  const first = f.request(25, { signal: controller.signal });
+  const secondRequest = first.then(result => {
+    completions++;
+    assert.deepEqual(result, confirmed);
+    return f.request(40);
+  });
+  await f.accept();
+  f.read(); await flush(); controller.abort();
+  assert.deepEqual(await f.request(), denied('busy'));
+  await f.accept(); f.read(highPair);
+  assert.deepEqual(await secondRequest, confirmed);
+  assert.equal(f.jobs.size, count);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.equal(completions, 1);
+  assert.equal(f.wire().commands().length, 2);
+});
+
+test('D1 unavailable output before invocation prevents dispatch even after immediate recovery', async t => {
+  const f = await speakerFixture(t);
+  f.onSchedule(() => {
+    f.output({ connected: [{}] });
+    f.output();
+  });
+  assert.deepEqual(await f.request(), denied('invalidated'));
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('D1 empty and paused playback do not veto an authorised speaker request', async t => {
+  const f = await speakerFixture(t);
+  f.send('playback/state', { tonie: null });
+  assert.equal(f.c.getDevice(main.routeId).playback, 'empty');
+  const p = f.request(); await f.accept(); f.read(); assert.deepEqual(await p, confirmed);
+  f.send('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused: true });
+  const q = f.request(40); await f.accept(); f.read(highPair); assert.deepEqual(await q, confirmed);
+  assert.equal(f.c.getDevice(main.routeId).playback, 'paused');
+  assert.equal(f.wire().commands().length, 2);
+});
+
+test('D1 natural credential expiry during admission cannot return an old exact match', async t => {
+  const f = await speakerFixture(t);
+  f.read();
+  f.offlineRenewal(); f.advance(240000); await flush(); f.advance(30000); await flush();
+  f.advance(29999); await flush();
+  assert.equal(f.lanes[0].options.tokenProvider.isCurrentRevision(1), true);
+  // Deadline origin, operation time and final credential validation straddle expiry.
+  f.tick(0.5, 0);
+  assert.deepEqual(await f.request(), denied('invalidated'));
+  assert.equal(f.wire().commands().length, 0);
+});
+
+test('D1 exact state cannot be reused from a retired transport session', async t => {
+  const f = await speakerFixture(t);
+  f.read(); assert.deepEqual(await f.request(), satisfied);
+  f.advance(240000); await flush();
+  assert.equal(f.session(), 2);
+  f.ready(main, { retain: true });
+  f.read(lowPair, { retain: true });
+  const p = f.request(); await f.accept();
+  assert.equal(f.wire().commands().length, 1);
+  f.read(); assert.deepEqual(await p, confirmed);
+});
+
+test('D1 deadline timer ownership and caller listeners retire on failed confirmation', async t => {
+  const f = await speakerFixture(t);
+  const controller = new AbortController(), baseline = f.jobs.size;
+  const p = f.request(25, { signal: controller.signal });
+  await f.accept();
+  f.read(highPair); f.read();
+  assert.deepEqual(await p, denied('invalidated', 'uncertain', true));
+  assert.equal(f.jobs.size, baseline);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  controller.abort(); f.advance(6000);
+  assert.equal(f.wire().commands().length, 1);
+});

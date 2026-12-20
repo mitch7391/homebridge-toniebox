@@ -1,6 +1,7 @@
 import { CommissioningObserver } from './commissioning.js';
 import { performance } from 'node:perf_hooks';
 import { createAuthClient } from './authClient.js';
+import { exactVolume, mapVolume, type VolumeTarget } from './volumeCommand.js';
 import { capturePermissions, VolumeAuthority } from './volumeGrant.js';
 import { createTokenManager } from './tokenManager.js';
 import { createDiscoveryClient } from './discoveryClient.js';
@@ -14,12 +15,12 @@ import type { BackendState } from './backendState.js';
 import type { DiscoveryResult, DiscoveryRequestOptions } from './discoveryTypes.js';
 import type { DiscoveryRunner, DiscoveryRunResult } from './discoveryRunnerTypes.js';
 import type { MqttLifecycle, MqttLifecycleStatus } from './mqttLifecycleTypes.js';
-import type { ApprovedRoutePlan, CompatibilityPolicy, VolumeCapability } from './routingTypes.js';
+import type { ApprovedRoutePlan, CompatibilityPolicy, VolumeCapability, VolumeGrant } from './routingTypes.js';
 import type { TokenClock, TokenManager } from './tokenManagerTypes.js';
 import { MAX_EXPERIMENTAL_CONNECTIONS } from './accountCoordinatorTypes.js';
 import type { AccountCoordinator, AccountCoordinatorOptions, CoordinatorFailure, CoordinatorResult, CoordinatorStatus,
   DiscoveryRecovery, DiscoveryRecoveryReason, ProductionChangeReason, ProductionInventory,
-  PlaybackTarget, PlaybackRequestResult, PlaybackRequestFailure } from './accountCoordinatorTypes.js';
+  PlaybackTarget, PlaybackRequestResult, PlaybackRequestFailure, VolumeRequestResult } from './accountCoordinatorTypes.js';
 
 const fail = (reason: CoordinatorFailure, retryAfterMs?: number): CoordinatorResult =>
   ({ ok: false, reason, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) });
@@ -76,27 +77,40 @@ interface Slot {
   volume?: VolumeAuthority;
   status: MqttLifecycleStatus;
 }
+const validTargetText = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256 && !/\s/u.test(v);
 const commandFailure = (reason: PlaybackRequestFailure, invoked = false): PlaybackRequestResult =>
   Object.freeze({ ok: false, reason, delivery: invoked ? 'uncertain' : 'not-dispatched' });
 const playbackEligible = (route: ApprovedRoutePlan['routes'][number]): boolean => route.identity.product === 'tb2'
   && route.identity.generation === 'tng' && route.identity.features?.includes('playbackControls') === true;
-interface Command {
+interface OwnedCommand {
   readonly context: Context;
   readonly slot: Slot;
   readonly target: PlaybackTarget;
-  readonly action: PlaybackAction;
   readonly session: number;
   readonly controller: AbortController;
   readonly resolve: (result: PlaybackRequestResult) => void;
   readonly deadline: number;
-  invoked: boolean;
   acknowledged: boolean;
-  /** Undefined until synchronous dispatch admission has returned; reentrant preparation messages cannot confirm. */
-  evidence?: boolean;
   timerEpoch?: object;
   cancelTimer?: () => void;
   removeAbort?: () => void;
 }
+interface Command extends OwnedCommand {
+  readonly action: PlaybackAction;
+  invoked: boolean;
+  /** Undefined until synchronous dispatch admission has returned; reentrant preparation messages cannot confirm. */
+  evidence?: boolean;
+}
+interface SpeakerCommand extends OwnedCommand {
+  readonly action: 'volume';
+  readonly grant: VolumeGrant;
+  readonly mapped: VolumeTarget;
+  readonly revoked: AbortSignal;
+  readonly invoked: boolean;
+  readonly admittedOrder: number;
+  evidence?: number;
+}
+type Pending = Command | SpeakerCommand;
 interface Operation { promise: Promise<CoordinatorResult>; resolve(value: CoordinatorResult): void }
 // The account context owns only negative evidence. Sessions, output and Volume stay in BackendState.
 function speakerOwner(account: string, household: string, mac: string): string {
@@ -126,7 +140,10 @@ class Coordinator implements AccountCoordinator {
   readonly #tokens: TokenManager;
   #context?: Context;
   #bindingSequence = 0;
-  readonly #commands = new Map<string, Command>();
+  readonly #commands = new Map<string, Pending>();
+  // One fence per immutable session grant. A replacement has no inherited positive evidence.
+  readonly #uncertain = new WeakMap<VolumeGrant, number>();
+  declare readonly requestSpeakerVolume?: AccountCoordinator['requestSpeakerVolume'];
   #commandAdmission = false;
   #commandCleanup = false;
   #productionEpoch: object = {};
@@ -144,6 +161,9 @@ class Coordinator implements AccountCoordinator {
   constructor(options: AccountCoordinatorOptions) {
     const { volumePermissions, ...rest } = options;
     this.#options = { ...rest, volumePermissions: capturePermissions(volumePermissions) };
+    if (this.#options.volumePermissions?.length) {
+      this.requestSpeakerVolume = this.#requestSpeakerVolume.bind(this);
+    }
     if (typeof options.onCommissioning === 'function') {
       this.#commissioning = new CommissioningObserver(options.onCommissioning);
     }
@@ -165,9 +185,19 @@ class Coordinator implements AccountCoordinator {
     this.#lastTime = n;
     return n;
   }
-  #settleCommand(p: Command, result: PlaybackRequestResult): void {
+  #settleCommand(p: Pending, result: PlaybackRequestResult): void {
     if (this.#commands.get(p.target.routeId) !== p) {
       return;
+    }
+    if (p.action === 'volume') {
+      if (result.ok) {
+        this.#uncertain.delete(p.grant);
+      } else if (result.delivery === 'uncertain') {
+        // Do not reuse even provisional feedback from this failed attempt for suppression.
+        const last = p.slot.state.getDevice(p.target.routeId)?.state.volume.order;
+        this.#uncertain.set(p.grant, last ?? Number.MAX_SAFE_INTEGER);
+      }
+      // Definitive non-dispatch leaves any earlier unresolved fence intact.
     }
     this.#commands.delete(p.target.routeId); p.timerEpoch = undefined;
     const cleaning = this.#commandCleanup;
@@ -274,8 +304,8 @@ class Coordinator implements AccountCoordinator {
       this.#settleCommand(p, Object.freeze({ ok: true, outcome: 'confirmed' }));
     }
   }
-  #armCommand(p: Command): void {
-    if (!this.#checkCommand(p)) {
+  #armCommand(p: Pending): void {
+    if (p.action === 'volume' ? !this.#checkVolume(p) : !this.#checkCommand(p)) {
       return;
     }
     const epoch = p.timerEpoch = {};
@@ -307,6 +337,164 @@ class Coordinator implements AccountCoordinator {
       quiet(cleanup);
     }
   }
+  #checkVolume(p: SpeakerCommand) {
+    const id = p.target.routeId;
+    if (this.#commands.get(id) !== p) {
+      return;
+    }
+    try {
+      const { slot, grant, session } = p;
+      const current = slot.lifecycle!.volumeSessionCurrent(session);
+      const now = this.#now();
+      if (this.#commands.get(id) !== p) {
+        return;
+      }
+      const observation = slot.state.getDevice(id);
+      if (now >= p.deadline) {
+        this.#settleCommand(p, commandFailure('timeout', p.invoked));
+      } else if (!current || p.revoked.aborted || slot.volume?.get(id) !== grant || slot.status.session !== session
+        || observation?.volume.ownerGeneration !== grant.ownerGeneration
+        || (observation.state.volume.invalidatedAt ?? 0) > p.admittedOrder) {
+        this.#settleCommand(p, commandFailure('invalidated', p.invoked));
+      } else if (!observation.volume.speaker) {
+        this.#settleCommand(p, commandFailure('insufficient-state', p.invoked));
+      } else {
+        return observation;
+      }
+    } catch {
+      this.#settleCommand(p, commandFailure('dependency', p.invoked));
+    }
+  }
+
+  #volumeSuccess(p: SpeakerCommand, outcome: 'already-satisfied' | 'confirmed'): void {
+    // The detached snapshot and target comparison can straddle a deadline or credential expiry.
+    if (this.#now() >= p.deadline) {
+      this.#settleCommand(p, commandFailure('timeout', p.invoked));
+    } else if (!p.slot.lifecycle!.volumeSessionCurrent(p.session)) {
+      this.#settleCommand(p, commandFailure('invalidated', p.invoked));
+    } else {
+      this.#settleCommand(p, Object.freeze({ ok: true, outcome }));
+    }
+  }
+
+  #completeVolume(p: SpeakerCommand): void {
+    const observation = this.#checkVolume(p);
+    if (observation && p.acknowledged && p.evidence !== undefined && exactVolume(observation, p.mapped) === p.evidence) {
+      this.#volumeSuccess(p, 'confirmed');
+    }
+  }
+
+  #requestSpeakerVolume(raw: PlaybackTarget, percentage: number, options: { readonly signal?: AbortSignal } = {}): Promise<VolumeRequestResult> {
+    const reject = (reason: PlaybackRequestFailure): Promise<VolumeRequestResult> =>
+      Promise.resolve({ ok: false, reason, delivery: 'not-dispatched', acknowledged: false });
+    if (this.#commandAdmission || this.#commandCleanup) {
+      return reject('busy');
+    }
+    this.#commandAdmission = true;
+    try {
+      const deadline = this.#now() + 5000;
+      if (!number(deadline)) {
+        return reject('dependency');
+      }
+      const mapped = mapVolume(percentage);
+      const target = raw && { accountUuid: raw.accountUuid, routeId: raw.routeId, macAddress: raw.macAddress };
+      if (!mapped || !target || ![target.accountUuid, target.routeId, target.macAddress].every(validTargetText)
+        || !options || typeof options !== 'object' || Array.isArray(options)) {
+        return reject('invalid-input');
+      }
+      const signal = options.signal;
+      if (signal !== undefined && !(signal instanceof AbortSignal)) {
+        return reject('invalid-input');
+      }
+      if (signal?.aborted) {
+        return reject('cancelled');
+      }
+      if (this.#stopped) {
+        return reject('stopped');
+      }
+      const context = this.#context, slot = context?.production, lifecycle = slot?.lifecycle;
+      const id = target.routeId, grant = slot?.volume?.get(id), session = slot?.status.session;
+      if (!context?.started || !slot || !grant || grant.context !== context.key || grant.accountUuid !== target.accountUuid
+        || grant.macAddress !== target.macAddress || !lifecycle || session === undefined) {
+        return reject('not-authorised');
+      }
+      const revoked = VolumeAuthority.signal(slot.volume, grant, mapped.level, session);
+      if (!revoked) {
+        return reject('not-authorised');
+      }
+      if (this.#commands.has(id)) {
+        return reject('busy');
+      }
+      const observation = slot.state.getDevice(id);
+      if (!observation?.volume.speaker) {
+        return reject('insufficient-state');
+      }
+      return new Promise<VolumeRequestResult>(resolve => {
+        const controller = new AbortController();
+        const p: SpeakerCommand = {
+          action: 'volume', context, slot, grant, target, session, mapped, deadline, revoked, controller,
+          admittedOrder: observation.state.volume.order, acknowledged: false,
+          get invoked() {
+            return lifecycle.volumeInvoked(controller.signal);
+          },
+          resolve: result => resolve(result.ok ? result : Object.freeze({ ...result, acknowledged: p.acknowledged })),
+        };
+        this.#commands.set(id, p);
+        try {
+          const abort = (): void => this.#settleCommand(p, commandFailure('cancelled', p.invoked));
+          const revoke = (): void => this.#settleCommand(p, commandFailure('invalidated', p.invoked));
+          p.removeAbort = () => {
+            revoked.removeEventListener('abort', revoke);
+            signal?.removeEventListener('abort', abort);
+          };
+          revoked.addEventListener('abort', revoke, { once: true });
+          signal?.addEventListener('abort', abort, { once: true });
+          if (this.#commands.get(id) !== p) {
+            quiet(p.removeAbort); return;
+          }
+          if (signal?.aborted) {
+            abort(); return;
+          }
+          const current = this.#checkVolume(p);
+          if (!current) {
+            return;
+          }
+          const order = exactVolume(current, mapped);
+          if (order !== undefined && order > (this.#uncertain.get(grant) ?? 0)) {
+            this.#volumeSuccess(p, 'already-satisfied');
+            return;
+          }
+          this.#armCommand(p);
+          if (!this.#checkVolume(p)) {
+            return;
+          }
+          const pending = lifecycle.publishVolume(grant, mapped.level, { session, deadline, signal: controller.signal });
+          void pending.then(rawResult => {
+            if (this.#commands.get(id) !== p) {
+              return;
+            }
+            const result = playbackPublishResult(rawResult);
+            if (!result || (result.ok && !p.invoked)) {
+              this.#settleCommand(p, commandFailure('dependency', true));
+            } else if (!result.ok) {
+              const reason = result.reason === 'capacity' ? 'busy' : result.reason;
+              this.#settleCommand(p, commandFailure(reason, p.invoked || result.delivery === 'uncertain'));
+            } else {
+              p.acknowledged = true;
+              this.#completeVolume(p);
+            }
+          }).catch(() => this.#settleCommand(p, commandFailure('dependency', p.invoked)));
+        } catch {
+          this.#settleCommand(p, commandFailure('dependency', p.invoked));
+        }
+      });
+    } catch {
+      return reject('dependency');
+    } finally {
+      this.#commandAdmission = false;
+    }
+  }
+
   requestPlayback(raw: PlaybackTarget, action: PlaybackAction, options: { readonly signal?: AbortSignal } = {}): Promise<PlaybackRequestResult> {
     if (this.#commandAdmission || this.#commandCleanup) {
       return Promise.resolve(commandFailure('busy'));
@@ -324,8 +512,7 @@ class Coordinator implements AccountCoordinator {
         return Promise.resolve(commandFailure('dependency'));
       }
       const target = raw && { accountUuid: raw.accountUuid, routeId: raw.routeId, macAddress: raw.macAddress };
-      const validText = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256 && !/\s/u.test(v);
-      if (!target || !validText(target.accountUuid) || !validText(target.routeId) || !validText(target.macAddress)
+      if (!target || !validTargetText(target.accountUuid) || !validTargetText(target.routeId) || !validTargetText(target.macAddress)
         || (action !== 'play' && action !== 'pause') || !options || typeof options !== 'object' || Array.isArray(options)) {
         return Promise.resolve(commandFailure('invalid-input'));
       }
@@ -545,6 +732,11 @@ class Coordinator implements AccountCoordinator {
           if (!this.#current(c)) {
             return;
           }
+          for (const p of [...this.#commands.values()]) {
+            if (p.action === 'volume' && p.context === c) {
+              this.#checkVolume(p);
+            }
+          }
           if (snapshot.status.renewal === 'attention-required' || snapshot.status.renewal === 'stopped') {
             c.production?.volume?.refresh();
             this.#cancelCommands('invalidated');
@@ -723,8 +915,6 @@ class Coordinator implements AccountCoordinator {
       onMessage: message => {
         if (live()) {
           const applied = bound.binding.onMessage(message);
-          // D.1 must consume each result (including rejected volumeInvalidation) here, before
-          // reentrant callbacks or coalesced presentation notices. Later feedback cannot rescue a failure.
           if (applied.accepted && plan.lane === 'production'
             && (message.topic.endsWith('/online-state') || message.topic.endsWith('/metrics/headphones'))) {
             const route = plan.routes.find(r => r.routeId === message.routeId);
@@ -739,7 +929,21 @@ class Coordinator implements AccountCoordinator {
             }
           }
           const pending = this.#commands.get(message.routeId);
-          if (applied.accepted && plan.lane === 'production' && pending?.slot === slot && pending.context === c) {
+          if (pending?.action === 'volume' && pending.slot === slot && pending.session === message.session) {
+            // Consume the binding's ordered decision before any observer or coalesced presentation refresh.
+            if (applied.volumeInvalidation !== undefined) {
+              this.#settleCommand(pending, commandFailure('invalidated', pending.invoked));
+            } else if (applied.accepted && !message.retained && !message.duplicate && message.topic.endsWith('/volume/state') && pending.invoked) {
+              const observation = slot.state.getDevice(message.routeId);
+              const order = observation && exactVolume(observation, pending.mapped);
+              if (order === undefined || order <= pending.admittedOrder) {
+                this.#settleCommand(pending, commandFailure('invalidated', true));
+              } else {
+                pending.evidence = order;
+                this.#completeVolume(pending);
+              }
+            }
+          } else if (applied.accepted && plan.lane === 'production' && pending?.action !== 'volume' && pending?.slot === slot && pending.context === c) {
             // Capture acceptance before any clock/status callback can reenter. A duplicate cannot renew confirmation.
             if (pending.evidence !== undefined && message.topic.endsWith('/playback/state')) {
               pending.evidence = pending.invoked && message.session === pending.session && !message.retained && !message.duplicate
