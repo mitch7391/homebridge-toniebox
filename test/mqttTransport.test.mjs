@@ -2675,3 +2675,545 @@ test('D1 deadline timer ownership and caller listeners retire on failed confirma
   controller.abort(); f.advance(6000);
   assert.equal(f.wire().commands().length, 1);
 });
+
+// D2 uses real MQTT.js and the same D1 transport and clock. No HAP server is published.
+async function combinedFixture(t, options = {}) {
+  const f = await speakerFixture(t, { playback: true, ...options });
+  const media = (paused, route = main, flags = {}) => f.send('playback/state', { tonie: 'SYNTHETIC_CONTENT', paused }, flags, route);
+  media(true);
+  const play = (opts, route = main) => f.c.requestPlayback(route, 'play', opts);
+  const pause = (opts, route = main) => f.c.requestPlayback(route, 'pause', opts);
+  const pair = (value = 25, opts = {}) => {
+    const context = { accessory: {}, connection: {}, ...opts };
+    return { play: play(context), volume: f.request(value, context) };
+  };
+  const sent = () => f.wires.flatMap(w => w.commands().map(p => JSON.parse(p.payload.toString())));
+  return { ...f, play, pause, media, pair, sent };
+}
+const setLow = { level: 4 }, startPlay = { action: 'start' }, pauseNow = { action: 'pause' };
+
+async function dispatchFixture(t, f) {
+  const { ProductionAccessories } = await import('../dist/productionAccessories.js');
+  const { PlatformAccessory } = await import('../node_modules/homebridge/dist/platformAccessory.js');
+  const hap = require('@homebridge/hap-nodejs');
+  const { Service: S, Characteristic: C } = hap;
+  let accessory;
+  const api = { hap, platformAccessory: PlatformAccessory, publishExternalAccessories(_plugin, list) {
+    [accessory] = list;
+  } };
+  const manager = new ProductionAccessories(api, f.c, assert.fail, {}, { enablePlaybackCommands: true });
+  t.after(() => manager.stop());
+  manager.refresh(); await flush();
+  const server = accessory._associatedHAPAccessory;
+  server.aid = 1;
+  const speakerService = accessory.getService(S.SmartSpeaker);
+  assert.equal(speakerService.testCharacteristic(C.Volume), false);
+  const target = speakerService.getCharacteristic(C.TargetMediaState);
+  const control = accessory.getService(S.Switch).getCharacteristic(C.On);
+  const volume = speakerService.addCharacteristic(new C.Volume());
+  const calls = [], callbacks = [], cache = [];
+  // Only this synthetic accessory has a Volume SET. Production TargetMediaState and Switch remain unmodified.
+  const bind = characteristic => characteristic.on('set', (value, callback, _context, connection) => {
+    calls.push(value);
+    void f.request(value, { accessory, connection }).then(outcome => {
+      callback(outcome.ok ? null : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      cache.push(characteristic.value);
+      const actual = f.c.getDevice(main.routeId)?.state.topics['volume/state']?.value.hardwarePercentage;
+      if (actual !== undefined) {
+        characteristic.updateValue(actual);
+      }
+    });
+  });
+  bind(volume);
+  const alternative = accessory.addService(S.Lightbulb, 'Test', 'fixture').getCharacteristic(C.Brightness);
+  bind(alternative);
+  for (const [i, ch] of [target, volume, control, alternative].entries()) {
+    ch.iid = i + 2;
+    const handler = ch.listeners('set')[0];
+    ch.removeListener('set', handler);
+    ch.on('set', (value, done, context, connection) => handler(value, status => {
+      callbacks.push(ch.iid);
+      done(status);
+    }, context, connection));
+  }
+  const dispatch = (rows, connection) => new Promise(resolve => {
+    server.handleSetCharacteristics(connection, { characteristics: rows.map(([iid, value]) => ({ aid: 1, iid, value })) },
+      (error, response) => resolve(error ?? Object.fromEntries(response.characteristics.map(c => [c.iid, c.status]))));
+  });
+  return { dispatch, calls, callbacks, volume, cache, target, control };
+}
+for (const order of ['Volume first', 'Play first', 'Switch first']) {
+  test('D2 actual HAP ordered ' + order, async t => {
+    const f = await combinedFixture(t), h = await dispatchFixture(t, f);
+    const action = order === 'Switch first' ? [4, true] : [2, 0];
+    const result = h.dispatch(order === 'Volume first' ? [[3, 25], action] : [action, [3, 25]], {});
+    assert.deepEqual(h.calls, [25]); assert.deepEqual(f.sent(), []);
+    await flush(); assert.deepEqual(f.sent(), [setLow]);
+    f.read(); await flush(); assert.deepEqual(f.sent(), [setLow]); assert.deepEqual(h.callbacks, []);
+    await f.accept(); assert.deepEqual(f.sent(), [setLow, startPlay]);
+    assert.deepEqual(h.callbacks, [3]); assert.deepEqual(h.cache, [25]); assert.equal(h.volume.value, 22);
+    f.media(false); await f.accept();
+    assert.deepEqual(await result, { [action[0]]: 0, 3: 0 });
+    assert.deepEqual(h.callbacks, [3, action[0]]);
+  });
+}
+
+for (const value of [0, 5, 39]) {
+  test('D2 actual HAP visible invalid ' + value, async t => {
+    const f = await combinedFixture(t), h = await dispatchFixture(t, f);
+    const pending = h.dispatch([[2, 0], [3, value]], {});
+    await flush(); assert.deepEqual(f.sent(), []);
+    const res = await pending;
+    assert.deepEqual(h.calls, [value]); assert.notEqual(res[2], 0); assert.notEqual(res[3], 0);
+    assert.deepEqual(h.callbacks.sort(), [2, 3]); assert.deepEqual(f.sent(), []);
+  });
+}
+test('D2 actual HAP prevalidation hides an invalid write and duplicate IID rejects whole request', async t => {
+  const f = await combinedFixture(t), h = await dispatchFixture(t, f);
+  assert.equal((await h.dispatch([[3, 25], [3, 40]], {})).httpCode, 422);
+  const pending = h.dispatch([[3, 101], [2, 0]], {});
+  await flush(); assert.deepEqual(h.calls, []); assert.deepEqual(f.sent(), [startPlay]);
+  await f.accept(); f.media(false);
+  assert.deepEqual(await pending, { 2: 0, 3: -70410 }); assert.deepEqual(h.callbacks, [2]);
+});
+test('D2 actual HAP competing Volume handlers poison collection', async t => {
+  const f = await combinedFixture(t), h = await dispatchFixture(t, f);
+  const result = await h.dispatch([[3, 22], [5, 40], [2, 0]], {});
+  assert.ok(Object.values(result).every(v => v !== 0));
+  assert.deepEqual(h.callbacks.sort(), [2, 3, 5]); assert.deepEqual(f.sent(), []);
+});
+for (const mode of ['connections', 'servers', 'undefined', 'turns']) {
+  test('D2 actual HAP independent ' + mode, async t => {
+    const f = await combinedFixture(t), h = await dispatchFixture(t, f), connection = mode === 'undefined' ? undefined : {};
+    const second = mode === 'servers' ? await dispatchFixture(t, f) : h;
+    const play = h.dispatch([[2, 0]], connection);
+    if (mode === 'turns') {
+      await Promise.resolve();
+    }
+    const write = second.dispatch([[3, 25]], mode === 'connections' ? {} : connection);
+    await flush(); assert.deepEqual(f.sent(), [startPlay]);
+    assert.notEqual((await write)[3], 0);
+    await f.accept(); f.media(false);
+    assert.deepEqual(await play, { 2: 0 }); assert.deepEqual(f.sent(), [startPlay]);
+  });
+}
+test('D2 actual HAP reentrant adjustment after Volume callback fails only dependent Play', async t => {
+  const f = await combinedFixture(t), h = await dispatchFixture(t, f);
+  f.read();
+  h.volume.once('change', () => {
+    f.read(highPair); f.read();
+  });
+  const result = await h.dispatch([[2, 0], [3, 25]], {});
+  assert.equal(result[3], 0); assert.notEqual(result[2], 0);
+  assert.deepEqual(h.callbacks, [3, 2]); assert.deepEqual(f.sent(), []);
+});
+
+for (const value of [0, 5, -1, 6.5, 101, '25', 39, 70]) {
+  test('D2 invalid Volume first blocks Play ' + typeof value + ' ' + value, async t => {
+    const f = await combinedFixture(t), key = { accessory: {}, connection: {} };
+    const volume = f.request(value, key), play = f.play(key);
+    assert.equal((await volume).ok, false); assert.equal((await play).delivery, 'not-dispatched');
+    assert.deepEqual(f.sent(), []);
+  });
+}
+
+test('D2 busy duplicates and late commands cannot join or replace active work', async t => {
+  const f = await combinedFixture(t), key = { accessory: {}, connection: {} };
+  const a = f.play(key), b = f.play(key);
+  assert.deepEqual(await b, publishFailed('busy')); assert.deepEqual(await a, publishFailed('busy'));
+  const p = f.pair(25, key);
+  await flush();
+  assert.deepEqual(await f.play(key), publishFailed('busy'));
+  assert.deepEqual(await f.request(40, key), denied('busy'));
+  await f.accept(); f.read(); await flush();
+  assert.deepEqual(await p.volume, confirmed); assert.deepEqual(await f.request(25, key), denied('busy'));
+  await f.accept(); f.media(false); assert.deepEqual(await p.play, confirmed);
+  assert.deepEqual(f.sent(), [setLow, startPlay]);
+});
+
+test('D2 exact Volume and already playing suppress both, changed target still operates', async t => {
+  const f = await combinedFixture(t);
+  f.media(false); f.read();
+  const p = f.pair();
+  assert.deepEqual(await p.volume, satisfied); assert.deepEqual(await p.play, satisfied);
+  const q = f.pair(40);
+  await f.accept(); f.read(highPair);
+  assert.deepEqual(await q.volume, confirmed); assert.deepEqual(await q.play, satisfied);
+  assert.deepEqual(f.sent(), [{ level: 6 }]);
+});
+
+for (const mode of ['missing', 'unsafe', 'capacity', 'no ACK', 'no observation', 'retained', 'duplicate',
+  'partial', 'contradiction', 'malformed', 'output', 'offline', 'cancel publication', 'cancel collection', 'cancel confirmation']) {
+  test('D2 withhold Play after ' + mode, async t => {
+    const f = await combinedFixture(t, bothSpeakers);
+    const controller = new AbortController();
+    let competing;
+    if (mode === 'missing') {
+      f.boxes[0].generation = undefined; await f.c.discover(); await flush();
+    } else if (mode === 'unsafe') {
+      f.output({ speaker: { output: false }, connected: [] });
+    } else if (mode === 'capacity') {
+      f.ready(other); competing = f.request(40, {}, other);
+    }
+    const p = f.pair(25, { signal: controller.signal });
+    if (mode === 'cancel collection') {
+      controller.abort();
+    }
+    await flush();
+    switch (mode) {
+    case 'missing': case 'unsafe': case 'cancel collection': break;
+    case 'capacity': await f.accept(); f.read(highPair, {}, other); assert.deepEqual(await competing, confirmed); break;
+    case 'no ACK': f.read(); f.advance(3000); break;
+    case 'no observation': await f.accept(); f.advance(5000); break;
+    case 'retained': case 'duplicate':
+      f.read(lowPair, mode === 'retained' ? { retain: true } : { dup: true }); await f.accept(); f.advance(5000); break;
+    case 'cancel publication': controller.abort(); break;
+    case 'cancel confirmation': await f.accept(); controller.abort(); break;
+    default:
+      f.read();
+      if (mode === 'offline') {
+        f.online('offline');
+      } else if (mode === 'output') {
+        f.output({ connected: [] });
+      } else {
+        f.read(mode === 'partial' ? { level: 4 } : mode === 'malformed' ? { level: -1 } : highPair);
+      }
+      f.read(); await f.accept();
+    }
+    const result = await p.volume;
+    assert.equal(result.ok, false);
+    const prevented = ['missing', 'unsafe', 'capacity', 'cancel collection'].includes(mode);
+    assert.equal(result.delivery, prevented ? 'not-dispatched' : 'uncertain');
+    assert.equal((await p.play).delivery, 'not-dispatched');
+    assert.deepEqual(f.sent(), mode === 'capacity' ? [{ level: 6 }] : prevented ? [] : [setLow]);
+  });
+}
+
+for (const delay of [4000, 4000.01, 5000]) {
+  test('D2 shared deadline ' + delay, async t => {
+    const f = await combinedFixture(t), ctx = { accessory: {}, connection: {} };
+    const play = f.play(ctx);
+    f.advance(100);
+    const volume = f.request(25, ctx);
+    await f.accept();
+    f.advance(delay - 100, false); f.read(); await flush();
+    assert.equal((await volume).ok, delay < 5000);
+    if (delay === 4000) {
+      assert.deepEqual(f.sent(), [setLow, startPlay]);
+      f.advance(1000, false); f.media(false); await f.accept();
+      assert.deepEqual(await play, publishFailed('timeout', 'uncertain'));
+    } else {
+      assert.deepEqual(f.sent(), [setLow]); assert.equal((await play).delivery, 'not-dispatched');
+    }
+  });
+}
+for (const delay of [4001, 5000]) {
+  test('D2 recheck margin after transport scheduling ' + delay, async t => {
+    const f = await combinedFixture(t);
+    f.read();
+    f.onSchedule(() => f.onSchedule(() => f.advance(delay, false)));
+    const p = f.pair();
+    assert.deepEqual(await p.volume, satisfied); assert.equal((await p.play).delivery, 'not-dispatched');
+    assert.deepEqual(f.sent(), []);
+  });
+}
+
+for (const mode of ['offline', 'malformed', 'replacement', 'owner', 'expiry', 'stop', 'abort Play', 'rotate', 'capability']) {
+  test('D2 invalidation in successful Volume continuation ' + mode, async t => {
+    const f = await combinedFixture(t, bothSpeakers);
+    if (mode === 'rotate') {
+      f.advance(239999);
+    } else if (mode === 'expiry') {
+      f.offlineRenewal(); f.advance(240000); await flush(); f.advance(30000); await flush(); f.advance(29999); await flush();
+    }
+    const ctx = { accessory: {}, connection: {} }, controller = new AbortController();
+    const play = f.play({ ...ctx, signal: controller.signal }), volume = f.request(25, ctx);
+    await f.accept();
+    const publication = mode === 'rotate' && t.mock.method(f.wire().client, 'publish');
+    if (mode === 'replacement') {
+      f.boxes.pop(); await f.c.discover();
+    } else if (mode === 'capability') {
+      f.boxes[0].generation = undefined; await f.c.discover();
+    } else {
+      f.read();
+      assert.deepEqual(await volume, confirmed);
+      switch (mode) {
+      case 'abort Play': controller.abort(); break;
+      case 'offline': f.online('offline'); f.ready(); f.read(); break;
+      case 'malformed': f.read({ level: -1 }); f.read(); break;
+      case 'rotate': f.advance(1); break;
+      case 'expiry': f.advance(1, false); break;
+      case 'stop': f.c.stop(); break;
+      case 'owner': f.c.setCredentials({ username: 'REPLACEMENT', password: 'SYNTHETIC' }); break;
+      }
+    }
+    if (mode === 'replacement' || mode === 'capability') {
+      assert.equal((await volume).ok, false);
+    }
+    await flush();
+    if (mode === 'rotate') {
+      // Starting async renewal does not retire the still-current credential. Dispatch precedes adoption.
+      assert.equal(f.session(), 2); assert.equal((await play).delivery, 'uncertain');
+      assert.equal(publication.mock.callCount(), 1);
+      assert.deepEqual(JSON.parse(publication.mock.calls[0].arguments[1]), startPlay);
+      // The retiring synthetic socket closes before the asynchronous stream write.
+      assert.deepEqual(f.sent(), [setLow]);
+      return;
+    }
+    assert.equal((await play).delivery, 'not-dispatched');
+    assert.deepEqual(f.sent(), [setLow]);
+    if (mode === 'capability') {
+      f.boxes[0].generation = 'tng'; await f.c.discover(); await flush();
+      f.ready(); f.read(); assert.deepEqual(await f.request(), satisfied);
+    }
+  });
+}
+
+for (const when of ['collection', 'before publication', 'before ACK', 'confirming', 'after Volume']) {
+  test('D2 priority prevents Play during ' + when, async t => {
+    const f = await combinedFixture(t);
+    let pause;
+    if (when === 'before publication') {
+      f.onSchedule(() => {
+        pause = f.pause();
+      });
+    }
+    const p = f.pair();
+    if (when === 'collection') {
+      pause = f.pause();
+    }
+    await flush();
+    if (when === 'before ACK') {
+      pause = f.pause();
+    }
+    await f.accept();
+    if (when === 'confirming') {
+      pause = f.pause();
+    }
+    f.read(); assert.deepEqual(await p.volume, confirmed);
+    if (when === 'after Volume') {
+      pause = f.pause();
+    }
+    assert.deepEqual(await pause, satisfied);
+    assert.deepEqual(await p.play, publishFailed('cancelled')); assert.deepEqual(f.sent(), [setLow]);
+  });
+}
+
+test('D2 priority stale paused evidence cannot suppress after possible Play invocation', async t => {
+  const f = await combinedFixture(t);
+  f.read();
+  const p = f.pair(); await flush(); assert.deepEqual(await p.volume, satisfied);
+  assert.deepEqual(f.sent(), [startPlay]);
+  const old = [...f.jobs].filter(j => j.at <= 5000);
+  const pause = f.pause(); await flush();
+  assert.deepEqual(await p.play, publishFailed('cancelled', 'uncertain'));
+  assert.deepEqual(f.sent(), [startPlay, pauseNow]);
+  assert.deepEqual(await f.pause(), publishFailed('busy'));
+  for (const j of old) {
+    j.callback();
+  }
+  f.ack(16, f.wire(), f.wire().commands()[0].messageId);
+  await flush();
+  f.media(false); await f.accept();
+  assert.deepEqual(await f.play(), publishFailed('busy'));
+  f.media(true); assert.deepEqual(await pause, confirmed);
+  assert.deepEqual(await f.pause(), satisfied); assert.deepEqual(f.sent(), [startPlay, pauseNow]);
+});
+
+test('D2 priority during real HAP pending Playback crosses Switch adapter exactly once', async t => {
+  const f = await combinedFixture(t), h = await dispatchFixture(t, f);
+  const p = h.dispatch([[2, 0]], {});
+  await f.accept();
+  const q = h.dispatch([[4, false]], {});
+  await flush(); assert.deepEqual(f.sent(), [startPlay, pauseNow]);
+  assert.notEqual((await p)[2], 0); await f.accept(); f.media(true);
+  assert.deepEqual(await q, { 4: 0 }); assert.deepEqual(h.callbacks, [2, 4]);
+});
+
+test('D2 earlier uncertain fence survives non-dispatch and duplicate feedback until independent observation', async t => {
+  const f = await combinedFixture(t);
+  const play = f.play(); await flush(); f.advance(3000); await flush();
+  assert.equal((await play).delivery, 'uncertain');
+  const cancel = new AbortController();
+  f.onSchedule(() => cancel.abort());
+  assert.deepEqual(await f.pause({ signal: cancel.signal }), publishFailed('cancelled'));
+  f.media(true, main, { dup: true });
+  const second = f.pause(); await flush();
+  assert.deepEqual(f.sent(), [startPlay, pauseNow]);
+  f.advance(3000); await flush(); assert.equal((await second).delivery, 'uncertain');
+  f.media(true); assert.deepEqual(await f.pause(), satisfied);
+  assert.deepEqual(f.sent(), [startPlay, pauseNow]);
+});
+
+test('D2 opposing fence survives verified owner continuity and clears only on fresh live feedback', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  const play = f.play(); await f.accept();
+  f.boxes.pop(); await f.c.discover(); await flush();
+  assert.equal((await play).delivery, 'uncertain');
+  f.ready(); f.media(true, main, { dup: true });
+  const pause = f.pause();
+  await flush(); assert.deepEqual(f.sent(), [startPlay, pauseNow]);
+  await f.accept(); f.media(true);
+  assert.deepEqual(await pause, confirmed);
+});
+
+test('D2 priority reserves released capacity before reentrant ordinary admission, independent of Volume outcome', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  f.ready(other); f.media(false);
+  const p = f.pair(); await flush();
+  const priority = f.pause();
+  assert.deepEqual(await f.pause(), publishFailed('busy'));
+  assert.deepEqual(await f.request(40, {}, other), denied('busy'));
+  const nested = p.volume.then(() => f.request(40, {}, other));
+  f.read(highPair); await flush();
+  assert.equal((await p.volume).delivery, 'uncertain');
+  assert.equal((await p.play).ok, false); assert.deepEqual(await nested, denied('busy'));
+  assert.deepEqual(f.sent(), [setLow, pauseNow]);
+  await f.accept(); f.media(true);
+  assert.deepEqual(await priority, confirmed);
+});
+
+test('D2 priority uses next publication without waiting for unrelated feedback and keeps own clock', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  f.ready(other); f.media(false, other);
+  const p = f.request(); await flush(); f.advance(2000);
+  const q = f.pause({}, other);
+  await flush(); assert.deepEqual(f.sent(), [setLow]);
+  await f.accept(); assert.deepEqual(f.sent(), [setLow, pauseNow]); await f.accept();
+  f.advance(3000); assert.deepEqual(await p, denied('timeout', 'uncertain', true));
+  f.advance(1999); f.media(true, other);
+  assert.deepEqual(await q, confirmed);
+});
+
+test('D2 cancelled reserved Pause never executes when capacity returns', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  f.ready(other); f.media(false, other);
+  const p = f.request(); await flush();
+  const controller = new AbortController(), q = f.pause({ signal: controller.signal }, other);
+  controller.abort(); assert.deepEqual(await q, publishFailed('cancelled'));
+  await f.accept(); f.read(); assert.deepEqual(await p, confirmed);
+  assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('D2 Volume confirmation and explicit Pause proceed independently on same device', async t => {
+  const f = await combinedFixture(t);
+  f.media(false);
+  const pair = f.pair(); await f.accept();
+  const pause = f.pause(); await f.accept(); f.media(true);
+  assert.deepEqual(await pause, confirmed);
+  f.read(); assert.deepEqual(await pair.volume, confirmed);
+  assert.deepEqual(await pair.play, publishFailed('cancelled')); assert.deepEqual(f.sent(), [setLow, pauseNow]);
+});
+
+test('D2 independent account owners never share a turn or publication reservation', async t => {
+  const f = await combinedFixture(t), g = await combinedFixture(t);
+  const context = { accessory: {}, connection: {} };
+  const play = f.play(context), volume = g.request(25, context);
+  await flush(); assert.deepEqual(f.sent(), [startPlay]); assert.deepEqual(g.sent(), [setLow]);
+  await f.accept(); await g.accept(); f.media(false); g.read();
+  assert.deepEqual(await play, confirmed); assert.deepEqual(await volume, confirmed);
+});
+
+test('D2 adopted replacement during Volume wait revokes dependent Play without replay', async t => {
+  const f = await combinedFixture(t);
+  f.advance(239999);
+  const pair = f.pair();
+  await f.accept(); f.advance(1); await flush();
+  assert.equal(f.session(), 2);
+  f.ready(); f.read(); f.media(true);
+  assert.deepEqual(await pair.volume, denied('invalidated', 'uncertain', true));
+  assert.equal((await pair.play).delivery, 'not-dispatched'); assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('D2 cancellation at guarded Play handoff and late exact state cannot rescue', async t => {
+  const f = await combinedFixture(t), controller = new AbortController();
+  f.read(); f.onSchedule(() => f.onSchedule(() => controller.abort()));
+  const p = f.pair(25, { signal: controller.signal });
+  assert.deepEqual(await p.volume, satisfied);
+  assert.deepEqual(await p.play, publishFailed('cancelled')); assert.deepEqual(f.sent(), []);
+  f.read(); f.media(false); await flush(); assert.deepEqual(f.sent(), []);
+});
+
+test('D2 callback cannot spend a fresh five seconds after Volume', async t => {
+  const f = await combinedFixture(t);
+  const pair = f.pair();
+  await f.accept(); f.advance(3900); f.read(); assert.deepEqual(await pair.volume, confirmed);
+  f.advance(101, false);
+  assert.deepEqual(await pair.play, publishFailed('timeout')); assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('D2 definitive non-dispatch cannot generate a spurious opposing fence', async t => {
+  const f = await combinedFixture(t), controller = new AbortController();
+  f.onSchedule(() => f.onSchedule(() => controller.abort()));
+  const play = f.play({ signal: controller.signal });
+  assert.deepEqual(await play, publishFailed('cancelled'));
+  assert.deepEqual(await f.pause(), satisfied); assert.deepEqual(f.sent(), []);
+});
+
+test('D2 reentrant priority before Play invocation takes a bounded handoff', async t => {
+  const f = await combinedFixture(t);
+  let pause;
+  f.onSchedule(() => f.onSchedule(() => {
+    f.media(false);
+    pause = f.pause();
+  }));
+  const play = f.play();
+  assert.deepEqual(await play, publishFailed('cancelled'));
+  await flush(); assert.deepEqual(f.sent(), [pauseNow]);
+  await f.accept(); f.media(true); assert.deepEqual(await pause, confirmed);
+});
+
+test('D2 uncertainty from failed Volume blocks exact old target in a later pair', async t => {
+  const f = await combinedFixture(t);
+  f.read();
+  const first = f.pair(40);
+  await flush(); f.advance(3000); await flush();
+  assert.equal((await first.volume).delivery, 'uncertain');
+  assert.equal((await first.play).delivery, 'not-dispatched');
+  const second = f.pair();
+  await flush(); assert.deepEqual(f.sent(), [{ level: 6 }, setLow]);
+  await f.accept(); f.read(); assert.deepEqual(await second.volume, confirmed);
+  await f.accept(); f.media(false); assert.deepEqual(await second.play, confirmed);
+});
+
+test('D2 independent callback outcomes when Play lacks content', async t => {
+  const f = await combinedFixture(t);
+  f.send('playback/state', { tonie: null, paused: true });
+  const p = f.pair();
+  await f.accept(); f.read();
+  assert.deepEqual(await p.volume, confirmed); assert.deepEqual(await p.play, publishFailed('insufficient-state'));
+  assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('D2 independent Play cancellation during Volume does not await or cancel feedback', async t => {
+  const f = await combinedFixture(t), controller = new AbortController(), ctx = { accessory: {}, connection: {} };
+  const play = f.play({ ...ctx, signal: controller.signal }), volume = f.request(25, ctx);
+  await flush(); controller.abort();
+  assert.deepEqual(await play, publishFailed('cancelled'));
+  await f.accept(); f.read(); assert.deepEqual(await volume, confirmed);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0); assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('D2 simultaneous different devices share capacity only until acknowledgement', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  f.ready(other); f.media(true, other);
+  const p = f.pair();
+  await f.accept();
+  const peer = f.play({}, other);
+  await f.accept();
+  f.read(); await f.accept(); f.media(false);
+  assert.deepEqual(await p.play, confirmed); assert.deepEqual(await p.volume, confirmed);
+  f.media(false, other); assert.deepEqual(await peer, confirmed);
+  assert.deepEqual(f.sent(), [setLow, startPlay, startPlay]);
+});
+
+test('D2 bounded priority is exclusive and expires without waiting for blocked callbacks', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  f.ready(other); f.media(false, other); f.media(false);
+  const p = f.request(); await flush();
+  const q = f.pause({}, other);
+  assert.deepEqual(await f.pause(), publishFailed('busy'));
+  f.advance(5000, false); f.ack(); await flush();
+  assert.equal((await p).delivery, 'uncertain');
+  assert.deepEqual(await q, publishFailed('timeout')); assert.deepEqual(f.sent(), [setLow]);
+});

@@ -1019,9 +1019,12 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
     assert.equal(await rejected, H.SERVICE_COMMUNICATION_FAILURE); assert.equal(f.commands.length, 0);
   });
   for (const enabled of [false, true]) {
-    await t.test('platform native writes compose with real coordinator, enabled=' + enabled, async () => {
+    await t.test('platform native writes compose with real coordinator, enabled=' + enabled, async subtest => {
       const f = setup(); f.manager.stop(); const jobs = new Set(), calls = [];
       let coordinator, lane, status = { phase: 'idle', connected: false }, now = 0;
+      // Use the same controlled clock for the real presentation. Fractional process time can
+      // make ceil((now + 10000) - now) exceed the fixture's strict 10000 ms timer ceiling.
+      subtest.mock.method(globalThis.performance, 'now', () => now);
       const ok = value => ({ ok: true, value, diagnostics: {
         rejectedEntries: 0, degradedEntries: 0, duplicateEntries: 0, ambiguousRoutingEntries: 0, continuationDetected: false,
       } });

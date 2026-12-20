@@ -18,7 +18,7 @@ import type { MqttLifecycle, MqttLifecycleStatus } from './mqttLifecycleTypes.js
 import type { ApprovedRoutePlan, CompatibilityPolicy, VolumeCapability, VolumeGrant } from './routingTypes.js';
 import type { TokenClock, TokenManager } from './tokenManagerTypes.js';
 import { MAX_EXPERIMENTAL_CONNECTIONS } from './accountCoordinatorTypes.js';
-import type { AccountCoordinator, AccountCoordinatorOptions, CoordinatorFailure, CoordinatorResult, CoordinatorStatus,
+import type { AccountCoordinator, AccountCoordinatorOptions, CommandOptions, CoordinatorFailure, CoordinatorResult, CoordinatorStatus,
   DiscoveryRecovery, DiscoveryRecoveryReason, ProductionChangeReason, ProductionInventory,
   PlaybackTarget, PlaybackRequestResult, PlaybackRequestFailure, VolumeRequestResult } from './accountCoordinatorTypes.js';
 
@@ -82,6 +82,25 @@ const commandFailure = (reason: PlaybackRequestFailure, invoked = false): Playba
   Object.freeze({ ok: false, reason, delivery: invoked ? 'uncertain' : 'not-dispatched' });
 const playbackEligible = (route: ApprovedRoutePlan['routes'][number]): boolean => route.identity.product === 'tb2'
   && route.identity.generation === 'tng' && route.identity.features?.includes('playbackControls') === true;
+interface Turn {
+  readonly target: PlaybackTarget;
+  readonly slot: Slot;
+  readonly session?: number;
+  readonly deadline: number;
+  readonly grant?: VolumeGrant;
+  accessory?: object;
+  connection?: object;
+  play?: { signal?: AbortSignal; resolve(result: PlaybackRequestResult): void };
+  volume?: { signal?: AbortSignal; percentage: number; resolve(result: VolumeRequestResult): void };
+  ambiguous?: boolean;
+  paused?: boolean;
+  cancelPlay?: () => void;
+  invalid?: boolean;
+  established?: VolumeTarget;
+}
+function volumeFailure(reason: PlaybackRequestFailure): VolumeRequestResult {
+  return { ok: false, reason, delivery: 'not-dispatched', acknowledged: false };
+}
 interface OwnedCommand {
   readonly context: Context;
   readonly slot: Slot;
@@ -118,6 +137,7 @@ function speakerOwner(account: string, household: string, mac: string): string {
 }
 
 interface Context {
+  readonly unsettled: Map<string, string>;
   readonly shutdown: Map<string, string>;
   key: symbol;
   controller: AbortController;
@@ -140,7 +160,11 @@ class Coordinator implements AccountCoordinator {
   readonly #tokens: TokenManager;
   #context?: Context;
   #bindingSequence = 0;
-  readonly #commands = new Map<string, Pending>();
+  readonly #commands = new Map<string, Command>();
+  readonly #speakers = new Map<string, SpeakerCommand>();
+  readonly #turns = new Map<string, Turn>();
+  #publisher?: Pending;
+  #priority?: Command;
   // One fence per immutable session grant. A replacement has no inherited positive evidence.
   readonly #uncertain = new WeakMap<VolumeGrant, number>();
   declare readonly requestSpeakerVolume?: AccountCoordinator['requestSpeakerVolume'];
@@ -162,7 +186,7 @@ class Coordinator implements AccountCoordinator {
     const { volumePermissions, ...rest } = options;
     this.#options = { ...rest, volumePermissions: capturePermissions(volumePermissions) };
     if (this.#options.volumePermissions?.length) {
-      this.requestSpeakerVolume = this.#requestSpeakerVolume.bind(this);
+      this.requestSpeakerVolume = this.#submitVolume.bind(this);
     }
     if (typeof options.onCommissioning === 'function') {
       this.#commissioning = new CommissioningObserver(options.onCommissioning);
@@ -185,21 +209,38 @@ class Coordinator implements AccountCoordinator {
     this.#lastTime = n;
     return n;
   }
+  #ownsPending(p: Pending): boolean {
+    return (p.action === 'volume' ? this.#speakers : this.#commands).get(p.target.routeId) === p;
+  }
   #settleCommand(p: Pending, result: PlaybackRequestResult): void {
-    if (this.#commands.get(p.target.routeId) !== p) {
+    if (!this.#ownsPending(p)) {
       return;
     }
     if (p.action === 'volume') {
       if (result.ok) {
         this.#uncertain.delete(p.grant);
+        const turn = this.#turns.get(p.target.routeId);
+        if (turn?.volume && turn.grant === p.grant) {
+          turn.established = p.mapped;
+        }
       } else if (result.delivery === 'uncertain') {
         // Do not reuse even provisional feedback from this failed attempt for suppression.
         const last = p.slot.state.getDevice(p.target.routeId)?.state.volume.order;
         this.#uncertain.set(p.grant, last ?? Number.MAX_SAFE_INTEGER);
       }
       // Definitive non-dispatch leaves any earlier unresolved fence intact.
+      this.#speakers.delete(p.target.routeId);
+    } else {
+      if (result.ok) {
+        p.context.unsettled.delete(p.target.routeId);
+      }
+      this.#commands.delete(p.target.routeId);
+      if (this.#priority === p) {
+        this.#priority = undefined;
+      }
     }
-    this.#commands.delete(p.target.routeId); p.timerEpoch = undefined;
+    this.#releasePublisher(p);
+    p.timerEpoch = undefined;
     const cleaning = this.#commandCleanup;
     this.#commandCleanup = true;
     try {
@@ -211,7 +252,12 @@ class Coordinator implements AccountCoordinator {
     }
   }
   #cancelCommands(reason: PlaybackRequestFailure, slot?: Slot): void {
-    for (const p of [...this.#commands.values()]) {
+    for (const turn of this.#turns.values()) {
+      if (!slot || turn.slot === slot) {
+        turn.invalid = true;
+      }
+    }
+    for (const p of [...this.#commands.values(), ...this.#speakers.values()]) {
       if (!slot || p.slot === slot) {
         this.#settleCommand(p, commandFailure(reason, p.invoked));
       }
@@ -266,12 +312,12 @@ class Coordinator implements AccountCoordinator {
       && slot.plan.routes.some(r => r.routeId === target.routeId && r.macAddress === target.macAddress && playbackEligible(r));
   }
   #checkCommand(p: Command): boolean {
-    if (this.#commands.get(p.target.routeId) !== p) {
+    if (!this.#ownsPending(p)) {
       return false;
     }
     try {
       const now = this.#now();
-      if (this.#commands.get(p.target.routeId) !== p) {
+      if (!this.#ownsPending(p)) {
         return false;
       }
       if (now >= p.deadline) {
@@ -279,18 +325,19 @@ class Coordinator implements AccountCoordinator {
       }
       const state = this.#commandState(p.context, p.slot, p.target, p.session);
       const after = this.#now();
-      if (this.#commands.get(p.target.routeId) !== p) {
+      if (!this.#ownsPending(p)) {
         return false;
       }
       if (after >= p.deadline) {
         this.#settleCommand(p, commandFailure('timeout', p.invoked)); return false;
       }
       const current = this.#commandObservation(p.slot, p.target);
-      if (state.reason || current.reason || !this.#ownsCommand(p.context, p.slot, p.target, p.session)) {
+      const expired = this.requestSpeakerVolume && !p.slot.lifecycle!.volumeSessionCurrent(p.session);
+      if (expired || state.reason || current.reason || !this.#ownsCommand(p.context, p.slot, p.target, p.session)) {
         this.#settleCommand(p, commandFailure(state.reason === 'not-ready' ? 'interrupted' : 'invalidated', p.invoked));
         return false;
       }
-      return this.#commands.get(p.target.routeId) === p;
+      return this.#ownsPending(p);
     } catch {
       this.#settleCommand(p, commandFailure('dependency', p.invoked)); return false;
     }
@@ -314,7 +361,7 @@ class Coordinator implements AccountCoordinator {
       const timer = setTimeout(callback, ms); timer.unref(); return () => clearTimeout(timer);
     });
     const cleanup = schedule(() => {
-      if (this.#commands.get(p.target.routeId) !== p || p.timerEpoch !== epoch) {
+      if (!this.#ownsPending(p) || p.timerEpoch !== epoch) {
         return;
       }
       p.timerEpoch = undefined;
@@ -331,7 +378,7 @@ class Coordinator implements AccountCoordinator {
     if (typeof cleanup !== 'function') {
       throw new Error('Invalid command scheduler');
     }
-    if (this.#commands.get(p.target.routeId) === p) {
+    if (this.#ownsPending(p)) {
       p.cancelTimer = cleanup;
     } else {
       quiet(cleanup);
@@ -339,14 +386,14 @@ class Coordinator implements AccountCoordinator {
   }
   #checkVolume(p: SpeakerCommand) {
     const id = p.target.routeId;
-    if (this.#commands.get(id) !== p) {
+    if (this.#speakers.get(id) !== p) {
       return;
     }
     try {
       const { slot, grant, session } = p;
       const current = slot.lifecycle!.volumeSessionCurrent(session);
       const now = this.#now();
-      if (this.#commands.get(id) !== p) {
+      if (this.#speakers.get(id) !== p) {
         return;
       }
       const observation = slot.state.getDevice(id);
@@ -384,7 +431,158 @@ class Coordinator implements AccountCoordinator {
     }
   }
 
-  #requestSpeakerVolume(raw: PlaybackTarget, percentage: number, options: { readonly signal?: AbortSignal } = {}): Promise<VolumeRequestResult> {
+  // Only trusted dual-command construction collects HAP writes. Direct D.1 calls stay synchronous.
+  #collect(raw: PlaybackTarget, options: CommandOptions): Turn | undefined {
+    if (!this.requestSpeakerVolume || !options || typeof options.connection !== 'object' || !options.connection
+      || typeof options.accessory !== 'object' || !options.accessory || !raw || !validTargetText(raw.routeId)) {
+      return;
+    }
+    const deadline = this.#now() + 5000;
+    const slot = this.#context?.production;
+    const { accountUuid, routeId, macAddress } = raw;
+    if (!slot || slot.plan.accountUuid !== accountUuid || !slot.plan.routes.some(r => r.routeId === routeId && r.macAddress === macAddress)) {
+      return;
+    }
+    if (this.#speakers.has(routeId) || this.#commands.has(routeId) || this.#commandCleanup || this.#commandAdmission) {
+      return;
+    }
+    const existing = this.#turns.get(routeId);
+    if (existing) {
+      return existing.connection === options.connection && existing.accessory === options.accessory && existing.slot === slot
+        && existing.target.accountUuid === accountUuid && existing.target.macAddress === macAddress ? existing : undefined;
+    }
+    const turn: Turn = {
+      target: { accountUuid, routeId, macAddress }, slot, session: slot.status.session, deadline,
+      grant: slot.volume?.get(routeId), accessory: options.accessory, connection: options.connection,
+    };
+    this.#turns.set(routeId, turn);
+    queueMicrotask(() => {
+      turn.connection = turn.accessory = undefined;
+      void this.#runTurn(turn);
+    });
+    return turn;
+  }
+
+  #submitVolume(target: PlaybackTarget, percentage: number, options: CommandOptions = {}): Promise<VolumeRequestResult> {
+    let turn: Turn | undefined;
+    try {
+      turn = this.#collect(target, options);
+      if (!turn) {
+        return this.#requestSpeakerVolume(target, percentage, options);
+      }
+      // Collect even invalid percentages. Rejecting before registration could strand a standalone Play.
+      if (turn.volume) {
+        turn.ambiguous = true;
+        return Promise.resolve(volumeFailure('busy'));
+      }
+      const signal = options.signal;
+      return new Promise(resolve => {
+        turn!.volume = { percentage, signal, resolve };
+      });
+    } catch {
+      if (turn) {
+        turn.invalid = true;
+      }
+      return Promise.resolve(volumeFailure('dependency'));
+    }
+  }
+
+  requestPlayback(target: PlaybackTarget, action: PlaybackAction, options: CommandOptions = {}): Promise<PlaybackRequestResult> {
+    try {
+      const turn = action === 'play' && this.#collect(target, options);
+      if (!turn) {
+        return this.#playback(target, action, options);
+      }
+      if (turn.play) {
+        turn.ambiguous = true;
+        return Promise.resolve(commandFailure('busy'));
+      }
+      const signal = options.signal;
+      return new Promise(resolve => {
+        turn.play = { signal, resolve };
+      });
+    } catch {
+      return Promise.resolve(commandFailure('dependency'));
+    }
+  }
+
+  #currentTurn(t: Turn): boolean {
+    return !t.invalid && this.#turns.get(t.target.routeId) === t && this.#context?.production === t.slot && t.slot.active
+      && t.session !== undefined && t.slot.status.session === t.session && (!t.volume || t.slot.volume?.get(t.target.routeId) === t.grant);
+  }
+
+  #dependentReady(t: Turn): boolean {
+    const observation = t.slot.state.getDevice(t.target.routeId);
+    return !!t.established && !!t.grant && !t.paused && !t.play?.signal?.aborted && this.#currentTurn(t)
+      && !!observation?.volume.speaker && observation.volume.ownerGeneration === t.grant.ownerGeneration
+      && exactVolume(observation, t.established) !== undefined && !!t.slot.lifecycle?.volumeSessionCurrent(t.session!);
+  }
+
+  async #runTurn(t: Turn): Promise<void> {
+    const { volume, target } = t;
+    let play = t.play;
+    const signal = play?.signal;
+    let completed = false;
+    const cancel = (): void => {
+      play?.resolve(commandFailure('cancelled'));
+      play = undefined;
+    };
+    try {
+      if (t.ambiguous || !this.#currentTurn(t)) {
+        const reason = t.ambiguous ? 'busy' : 'invalidated';
+        volume?.resolve(volumeFailure(reason));
+        play?.resolve(commandFailure(reason));
+        return;
+      }
+      if (volume) {
+        // Cancellation of one HAP write must not take the other callback with it.
+        if (play && (t.paused || signal?.aborted)) {
+          cancel();
+        } else if (play && (!signal || signal instanceof AbortSignal)) {
+          t.cancelPlay = cancel;
+          signal?.addEventListener('abort', cancel, { once: true });
+        }
+        const result = await this.#requestSpeakerVolume(target, volume.percentage, { signal: volume.signal }, t);
+        completed = true;
+        volume.resolve(result);
+        if (!result.ok) {
+          play?.resolve(commandFailure('invalidated'));
+          return;
+        }
+        // Let the Volume callback run while the device remains reserved. Revalidate after reentrancy.
+        await Promise.resolve();
+        t.cancelPlay = undefined;
+        if (signal instanceof AbortSignal) {
+          signal.removeEventListener('abort', cancel);
+        }
+      }
+      if (play) {
+        if (t.paused || play.signal?.aborted) {
+          play.resolve(commandFailure('cancelled'));
+        } else if (!this.#currentTurn(t) || (volume && !this.#dependentReady(t))) {
+          play.resolve(commandFailure('invalidated'));
+        } else {
+          // Admission is synchronous. The Playback operation now owns cancellation and completion.
+          void this.#playback(target, 'play', { signal: play.signal }, t).then(play.resolve);
+        }
+      }
+    } catch {
+      if (!completed) {
+        volume?.resolve(volumeFailure('dependency'));
+      }
+      play?.resolve(commandFailure('dependency'));
+    } finally {
+      t.cancelPlay = undefined;
+      if (signal instanceof AbortSignal) {
+        signal.removeEventListener('abort', cancel);
+      }
+      if (this.#turns.get(target.routeId) === t) {
+        this.#turns.delete(target.routeId);
+      }
+    }
+  }
+
+  #requestSpeakerVolume(raw: PlaybackTarget, percentage: number, options: CommandOptions, turn?: Turn): Promise<VolumeRequestResult> {
     const reject = (reason: PlaybackRequestFailure): Promise<VolumeRequestResult> =>
       Promise.resolve({ ok: false, reason, delivery: 'not-dispatched', acknowledged: false });
     if (this.#commandAdmission || this.#commandCleanup) {
@@ -392,7 +590,7 @@ class Coordinator implements AccountCoordinator {
     }
     this.#commandAdmission = true;
     try {
-      const deadline = this.#now() + 5000;
+      const deadline = turn?.deadline ?? this.#now() + 5000;
       if (!number(deadline)) {
         return reject('dependency');
       }
@@ -422,7 +620,7 @@ class Coordinator implements AccountCoordinator {
       if (!revoked) {
         return reject('not-authorised');
       }
-      if (this.#commands.has(id)) {
+      if (this.#speakers.has(id) || this.#commands.has(id) || this.#turns.get(id) !== turn) {
         return reject('busy');
       }
       const observation = slot.state.getDevice(id);
@@ -439,7 +637,7 @@ class Coordinator implements AccountCoordinator {
           },
           resolve: result => resolve(result.ok ? result : Object.freeze({ ...result, acknowledged: p.acknowledged })),
         };
-        this.#commands.set(id, p);
+        this.#speakers.set(id, p);
         try {
           const abort = (): void => this.#settleCommand(p, commandFailure('cancelled', p.invoked));
           const revoke = (): void => this.#settleCommand(p, commandFailure('invalidated', p.invoked));
@@ -449,7 +647,7 @@ class Coordinator implements AccountCoordinator {
           };
           revoked.addEventListener('abort', revoke, { once: true });
           signal?.addEventListener('abort', abort, { once: true });
-          if (this.#commands.get(id) !== p) {
+          if (this.#speakers.get(id) !== p) {
             quiet(p.removeAbort); return;
           }
           if (signal?.aborted) {
@@ -468,9 +666,15 @@ class Coordinator implements AccountCoordinator {
           if (!this.#checkVolume(p)) {
             return;
           }
+          if (this.#publisher || this.#priority) {
+            this.#settleCommand(p, commandFailure('busy'));
+            return;
+          }
+          this.#publisher = p;
           const pending = lifecycle.publishVolume(grant, mapped.level, { session, deadline, signal: controller.signal });
           void pending.then(rawResult => {
-            if (this.#commands.get(id) !== p) {
+            this.#releasePublisher(p);
+            if (this.#speakers.get(id) !== p) {
               return;
             }
             const result = playbackPublishResult(rawResult);
@@ -495,8 +699,100 @@ class Coordinator implements AccountCoordinator {
     }
   }
 
-  requestPlayback(raw: PlaybackTarget, action: PlaybackAction, options: { readonly signal?: AbortSignal } = {}): Promise<PlaybackRequestResult> {
-    if (this.#commandAdmission || this.#commandCleanup) {
+  #playbackOwner(slot: Slot, target: PlaybackTarget): string {
+    const route = slot.plan.routes.find(r => r.routeId === target.routeId)!;
+    return speakerOwner(target.accountUuid, route.householdId, target.macAddress);
+  }
+
+  #releasePublisher(p: Pending): void {
+    if (this.#publisher !== p) {
+      return;
+    }
+    this.#publisher = undefined;
+    const next = this.#priority;
+    if (next) {
+      // Never dispatch inside transport/abort cleanup. Ordinary publications cannot take the reservation.
+      queueMicrotask(() => {
+        if (this.#priority === next && !this.#publisher) {
+          this.#publishPlayback(next);
+        }
+      });
+    }
+  }
+
+  #publishPlayback(p: Command, turn?: Turn): void {
+    const { slot, action, target } = p;
+    const guarded = !!this.requestSpeakerVolume;
+    try {
+      const lifecycle = slot.lifecycle, publish = lifecycle?.publishPlayback;
+      if (typeof publish !== 'function') {
+        throw new Error('Missing publisher');
+      }
+      if (!this.#checkCommand(p)) {
+        return;
+      }
+      if (guarded) {
+        if (this.#publisher || (this.#priority && this.#priority !== p)) {
+          this.#settleCommand(p, commandFailure('busy'));
+          return;
+        }
+        this.#publisher = p;
+        if (this.#priority === p) {
+          this.#priority = undefined;
+        }
+      }
+      const boundary = guarded ? {
+        deadline: p.deadline,
+        invoking: () => {
+          if (this.#publisher !== p || p.invoked || !this.#checkCommand(p)) {
+            return false;
+          }
+          if (turn?.volume && !this.#dependentReady(turn)) {
+            this.#settleCommand(p, commandFailure('invalidated'));
+            return false;
+          }
+          const remaining = p.deadline - this.#now();
+          if (remaining <= 0 || (turn?.volume && remaining < 1000)) {
+            this.#settleCommand(p, commandFailure('timeout'));
+            return false;
+          }
+          if (this.#publisher !== p || !lifecycle!.volumeSessionCurrent(p.session)) {
+            return false;
+          }
+          // No earlier observation may suppress an opposing request from this point.
+          // A definitive refusal before this point cannot retire a previous operation's fence.
+          p.context.unsettled.set(target.routeId, this.#playbackOwner(slot, target));
+          p.invoked = true;
+          return true;
+        },
+      } : undefined;
+      p.invoked = !guarded;
+      const pending = publish.call(lifecycle, target.routeId, action, { session: p.session, signal: p.controller.signal, boundary });
+      p.evidence = false;
+      void Promise.resolve(pending).then(rawResult => {
+        this.#releasePublisher(p);
+        if (!this.#checkCommand(p)) {
+          return;
+        }
+        const result = playbackPublishResult(rawResult);
+        if (!result || (guarded && result.ok && !p.invoked)) {
+          this.#settleCommand(p, commandFailure('dependency', true));
+        } else if (!result.ok) {
+          this.#settleCommand(p, commandFailure(result.reason === 'capacity' ? 'busy' : result.reason,
+            (guarded && p.invoked) || result.delivery === 'uncertain'));
+        } else {
+          p.acknowledged = true; this.#completeCommand(p);
+        }
+      }).catch(() => this.#settleCommand(p, commandFailure('dependency', p.invoked)));
+    } catch {
+      this.#settleCommand(p, commandFailure('dependency', p.invoked));
+    }
+  }
+
+  #playback(raw: PlaybackTarget, action: PlaybackAction, options: CommandOptions, turn?: Turn): Promise<PlaybackRequestResult> {
+    const priority = !!this.requestSpeakerVolume && action === 'pause';
+    const admitting = this.#commandAdmission;
+    if ((admitting && !priority) || this.#commandCleanup) {
       return Promise.resolve(commandFailure('busy'));
     }
     this.#commandAdmission = true;
@@ -507,7 +803,7 @@ class Coordinator implements AccountCoordinator {
       if (this.#options.enablePlaybackCommands !== true) {
         return Promise.resolve(commandFailure('not-authorised'));
       }
-      const deadline = this.#now() + 5000;
+      const deadline = turn?.deadline ?? this.#now() + 5000;
       if (deadline > Number.MAX_SAFE_INTEGER) {
         return Promise.resolve(commandFailure('dependency'));
       }
@@ -527,14 +823,16 @@ class Coordinator implements AccountCoordinator {
       if (!c || !slot) {
         return Promise.resolve(commandFailure('not-authorised'));
       }
-      if (this.#commands.has(target.routeId)) {
+      const id = target.routeId, active = this.#commands.get(id), collecting = this.#turns.get(id);
+      if (priority ? (this.#priority || active?.action === 'pause') : (active || this.#speakers.has(id) || collecting !== turn)) {
         return Promise.resolve(commandFailure('busy'));
       }
       const state = this.#commandState(c, slot, target);
       if (state.reason) {
         return Promise.resolve(commandFailure(state.reason));
       }
-      if (this.#now() >= deadline) {
+      const remaining = deadline - this.#now();
+      if (remaining <= 0 || (turn?.volume && remaining < 1000)) {
         return Promise.resolve(commandFailure('timeout'));
       }
       if (!this.#ownsCommand(c, slot, target, state.session!)) {
@@ -547,13 +845,32 @@ class Coordinator implements AccountCoordinator {
       if (current.reason) {
         return Promise.resolve(commandFailure(current.reason));
       }
+      if (turn?.volume && !this.#dependentReady(turn)) {
+        return Promise.resolve(commandFailure('invalidated'));
+      }
+      if (this.requestSpeakerVolume && !slot.lifecycle!.volumeSessionCurrent(state.session!)) {
+        return Promise.resolve(commandFailure('invalidated'));
+      }
+      if (priority && collecting) {
+        collecting.paused = true;
+        collecting.cancelPlay?.();
+      }
       if (current.observation!.playback === (action === 'play' ? 'playing' : 'paused')
-        && current.observation!.freshness['playback/state'] === 'observed') {
+        && current.observation!.freshness['playback/state'] === 'observed' && !active
+        && c.unsettled.get(id) !== this.#playbackOwner(slot, target)) {
         return Promise.resolve(Object.freeze({ ok: true, outcome: 'already-satisfied' }));
       }
       return new Promise<PlaybackRequestResult>(resolve => {
         const p: Command = { context: c, slot, target, action, session: state.session!, deadline,
           controller: new AbortController(), resolve, invoked: false, acknowledged: false };
+        // If retiring the active Play releases capacity, its cleanup schedules the handoff.
+        const handoff = priority && !!active && active === this.#publisher;
+        if (priority) {
+          this.#priority = p;
+          if (active) {
+            this.#settleCommand(active, commandFailure('cancelled', active.invoked));
+          }
+        }
         this.#commands.set(target.routeId, p);
         try {
           const abort = (): void => this.#settleCommand(p, commandFailure('cancelled', p.invoked));
@@ -566,29 +883,9 @@ class Coordinator implements AccountCoordinator {
             abort(); return;
           }
           this.#armCommand(p);
-          const lifecycle = slot.lifecycle, publish = lifecycle?.publishPlayback;
-          if (typeof publish !== 'function') {
-            throw new Error('Missing publisher');
+          if (!handoff && this.#ownsPending(p) && !(priority && this.#publisher)) {
+            this.#publishPlayback(p, turn);
           }
-          if (!this.#checkCommand(p)) {
-            return;
-          }
-          p.invoked = true;
-          const pending = publish.call(lifecycle, target.routeId, action, { session: p.session, signal: p.controller.signal });
-          p.evidence = false; // Network observations after dispatch may precede the asynchronous PUBACK result.
-          void Promise.resolve(pending).then(rawResult => {
-            if (!this.#checkCommand(p)) {
-              return;
-            }
-            const result = playbackPublishResult(rawResult);
-            if (!result) {
-              this.#settleCommand(p, commandFailure('dependency', true));
-            } else if (!result.ok) {
-              this.#settleCommand(p, commandFailure(result.reason === 'capacity' ? 'busy' : result.reason, result.delivery === 'uncertain'));
-            } else {
-              p.acknowledged = true; this.#completeCommand(p);
-            }
-          }).catch(() => this.#settleCommand(p, commandFailure('dependency', p.invoked)));
         } catch {
           this.#settleCommand(p, commandFailure('dependency', p.invoked));
         }
@@ -596,7 +893,7 @@ class Coordinator implements AccountCoordinator {
     } catch {
       return Promise.resolve(commandFailure('dependency'));
     } finally {
-      this.#commandAdmission = false;
+      this.#commandAdmission = admitting;
     }
   }
   #remaining(): number {
@@ -723,7 +1020,8 @@ class Coordinator implements AccountCoordinator {
         this.#credentials = undefined; this.#fatal('authentication'); return fail('authentication');
       }
       this.#credentials = value;
-      const c: Context = { key: Symbol(), controller: new AbortController(), experiments: new Map(), shutdown: new Map(), started: false };
+      const c: Context = { key: Symbol(), controller: new AbortController(), experiments: new Map(),
+        shutdown: new Map(), unsettled: new Map(), started: false };
       this.#context = c;
       this.#commissioning?.reset();
       if (this.#commissioning || this.#options.enablePlaybackCommands === true || this.#options.volumePermissions?.length) {
@@ -732,8 +1030,13 @@ class Coordinator implements AccountCoordinator {
           if (!this.#current(c)) {
             return;
           }
-          for (const p of [...this.#commands.values()]) {
-            if (p.action === 'volume' && p.context === c) {
+          if (this.requestSpeakerVolume) {
+            for (const p of [...this.#commands.values()]) {
+              this.#checkCommand(p);
+            }
+          }
+          for (const p of [...this.#speakers.values()]) {
+            if (p.context === c) {
               this.#checkVolume(p);
             }
           }
@@ -879,7 +1182,7 @@ class Coordinator implements AccountCoordinator {
           const newSession = status.phase === 'ready' && slot.status.session !== status.session;
           slot.status = status;
           slot.volume?.refresh(status.session);
-          for (const p of [...this.#commands.values()]) {
+          for (const p of [...this.#commands.values(), ...this.#speakers.values()]) {
             if (p.slot === slot && (status.phase !== 'ready' || status.session !== p.session)) {
               this.#settleCommand(p, commandFailure('interrupted', p.invoked));
             }
@@ -928,7 +1231,13 @@ class Coordinator implements AccountCoordinator {
               }
             }
           }
-          const pending = this.#commands.get(message.routeId);
+          const turn = this.#turns.get(message.routeId);
+          if (turn?.slot === slot && turn.session === message.session && turn.established
+            && (applied.volumeInvalidation !== undefined || (applied.accepted && message.topic.endsWith('/volume/state')
+              && exactVolume(slot.state.getDevice(message.routeId)!, turn.established) === undefined))) {
+            turn.invalid = true;
+          }
+          const pending = this.#speakers.get(message.routeId);
           if (pending?.action === 'volume' && pending.slot === slot && pending.session === message.session) {
             // Consume the binding's ordered decision before any observer or coalesced presentation refresh.
             if (applied.volumeInvalidation !== undefined) {
@@ -943,13 +1252,24 @@ class Coordinator implements AccountCoordinator {
                 this.#completeVolume(pending);
               }
             }
-          } else if (applied.accepted && plan.lane === 'production' && pending?.action !== 'volume' && pending?.slot === slot && pending.context === c) {
-            // Capture acceptance before any clock/status callback can reenter. A duplicate cannot renew confirmation.
-            if (pending.evidence !== undefined && message.topic.endsWith('/playback/state')) {
-              pending.evidence = pending.invoked && message.session === pending.session && !message.retained && !message.duplicate
-                && slot.state.getDevice(message.routeId)?.playback === (pending.action === 'play' ? 'playing' : 'paused');
+          }
+          const playback = this.#commands.get(message.routeId);
+          if (applied.accepted && plan.lane === 'production' && !playback && !message.retained && !message.duplicate
+            && message.topic.endsWith('/playback/state') && c.unsettled.has(message.routeId)) {
+            const current = slot.state.getDevice(message.routeId);
+            if (current && current.state.topics['online-state']?.session === message.session
+              && current.state.topics['online-state'].value.onlineState === 'connected' && ['playing', 'paused'].includes(current.playback)
+              && current.freshness['playback/state'] === 'observed') {
+              c.unsettled.delete(message.routeId);
             }
-            this.#completeCommand(pending);
+          }
+          if (applied.accepted && plan.lane === 'production' && playback?.slot === slot && playback.context === c) {
+            // Capture acceptance before any clock/status callback can reenter. A duplicate cannot renew confirmation.
+            if (playback.evidence !== undefined && message.topic.endsWith('/playback/state')) {
+              playback.evidence = playback.invoked && message.session === playback.session && !message.retained && !message.duplicate
+                && slot.state.getDevice(message.routeId)?.playback === (playback.action === 'play' ? 'playing' : 'paused');
+            }
+            this.#completeCommand(playback);
           }
           if (plan.lane === 'production' && (applied.accepted || applied.authorityChanged) && live()) {
             const session = slot.status.session;
@@ -989,13 +1309,18 @@ class Coordinator implements AccountCoordinator {
     const qualified = this.#status.authority === 'current' ? volumeCapabilities(approval) : new Map<string, VolumeCapability>();
     // Only complete, unambiguous discovery can prove removal or a change of owner.
     if (approval.production) {
-      for (const [id, owner] of c.shutdown) {
+      for (const [id, owner] of [...c.shutdown, ...c.unsettled]) {
         const absent = !approval.observations.some(o => o.device.id === id);
         // Enumeration proves absence, but only a freshly validated route can prove replacement.
         const route = approval.production.routes.find(r => r.routeId === id);
         if (absent || (route && (route.identity.product !== 'tb2' || route.identity.generation !== 'tng'
           || owner !== speakerOwner(approval.production.accountUuid, route.householdId, route.macAddress)))) {
-          c.shutdown.delete(id);
+          if (c.shutdown.get(id) === owner) {
+            c.shutdown.delete(id);
+          }
+          if (c.unsettled.get(id) === owner) {
+            c.unsettled.delete(id);
+          }
         }
       }
     }

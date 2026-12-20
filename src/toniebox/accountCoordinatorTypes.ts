@@ -61,6 +61,12 @@ export interface ProductionChange {
 }
 
 /** Private identity precondition, never diagnostic data. Copied at request admission. */
+/** Ephemeral HAP identities. Neither object is a client ID or a transaction identifier. */
+export interface CommandOptions {
+  readonly signal?: AbortSignal;
+  readonly accessory?: object;
+  readonly connection?: object;
+}
 export interface PlaybackTarget { readonly accountUuid: string; readonly routeId: string; readonly macAddress: string }
 export type PlaybackRequestFailure = PlaybackPublishFailure | 'insufficient-state' | 'busy' | 'invalidated' | 'stopped';
 export type PlaybackRequestResult = { readonly ok: true; readonly outcome: 'already-satisfied' | 'confirmed' } | {
@@ -99,10 +105,10 @@ export interface AccountCoordinator {
   getStatus(): CoordinatorStatus;
   /** Private normal-speaker control. Absent without trusted Volume permissions. */
   readonly requestSpeakerVolume?: (target: PlaybackTarget, percentage: number,
-    options?: { readonly signal?: AbortSignal }) => Promise<VolumeRequestResult>;
+    options?: CommandOptions) => Promise<VolumeRequestResult>;
   /** Five-second bounded physical-state confirmation; no command queue or replay. */
   requestPlayback(target: PlaybackTarget, action: PlaybackAction,
-    options?: { readonly signal?: AbortSignal }): Promise<PlaybackRequestResult>;
+    options?: CommandOptions): Promise<PlaybackRequestResult>;
   /** Detached, frozen current production authority only. Empty after revocation; excludes experiments.
    * last-known means existing approval retained by reconciliation, never permission inferred from state. */
   getProductionInventory(): ProductionInventory;

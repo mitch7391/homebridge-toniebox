@@ -6,7 +6,7 @@ import { Duplex, Transform } from 'node:stream';
 import { MqttClient } from 'mqtt';
 import WebSocket, { createWebSocketStream } from 'ws';
 import { VolumeAuthority } from './volumeGrant.js';
-import type { VolumeChannel, VolumePublication } from './mqttTransportTypes.js';
+import type { PlaybackBoundary, VolumeChannel, VolumePublication } from './mqttTransportTypes.js';
 import type { MqttCredentials, MqttFailure, MqttMessage, MqttResult, MqttRoute,
   MqttStatus, MqttTransport, MqttTransportOptions, PlaybackPublishFailure, PlaybackPublishResult } from './mqttTransportTypes.js';
 
@@ -591,7 +591,7 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
     settled?.({ ok: false, error: { ...error } });
     notify();
   };
-  function publish(routeId: string, action: string, requestOptions: { readonly signal?: AbortSignal },
+  function publish(routeId: string, action: string, requestOptions: { readonly signal?: AbortSignal; readonly boundary?: PlaybackBoundary },
     volume?: VolumePublication): Promise<PlaybackPublishResult> {
     let signal: AbortSignal | undefined;
     try {
@@ -599,6 +599,7 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
         || typeof requestOptions !== 'object' || Array.isArray(requestOptions)) {
         return Promise.resolve(publishFailure('invalid-input'));
       }
+      const boundary = volume ? undefined : requestOptions.boundary;
       signal = requestOptions.signal;
       if (signal !== undefined && !(signal instanceof AbortSignal)) {
         return Promise.resolve(publishFailure('invalid-input'));
@@ -633,7 +634,7 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
           // Install ownership before clock/scheduler/signal seams can reenter.
           publication = p;
           const start = now().monotonicMs;
-          p.deadline = Math.min(start + PUBLISH_ACK_MS, volume?.deadline ?? Infinity);
+          p.deadline = Math.min(start + PUBLISH_ACK_MS, volume?.deadline ?? boundary?.deadline ?? Infinity);
           if (volume && (volume.deadline <= start || volume.deadline - start > 5000)) {
             settlePublication(p, publishFailure(volume.deadline <= start ? 'timeout' : 'invalid-input'));
             return;
@@ -659,6 +660,10 @@ export function createMqttTransport(options: MqttTransportOptions): MqttTranspor
             return;
           }
           if (typeof invoke !== 'function' || (volume && (!owner.connected || !volumeChannel?.invoking(volume)))) {
+            settlePublication(p, publishFailure('interrupted'));
+            return;
+          }
+          if (boundary && (!owner.connected || !boundary.invoking() || publication !== p)) {
             settlePublication(p, publishFailure('interrupted'));
             return;
           }
