@@ -54,7 +54,7 @@ Increment 8B.5 has completed further HomeKit volume presentation research, physi
 
 Native SmartSpeaker volume scene actions and an optional direct volume slider have been demonstrated in isolated presentation laboratories. Guarded volume commands have also been successfully exercised against a physical Toniebox 2.
 
-Guarded production volume publishing infrastructure is implemented internally. Authorised volume command coordination, physical-state confirmation and HomeKit volume controls are not yet implemented. Headphone status, sleep timer controls, additional device settings and configurable independent Playback Switch presentation also remain under development.
+Guarded production volume publishing infrastructure and authorised individual volume command coordination, including physical-state confirmation logic, are implemented internally. Combined playback and volume coordination and HomeKit volume controls are not yet implemented. Headphone status, sleep timer controls, additional device settings and configurable independent Playback Switch presentation also remain under development.
 
 Separately, initial research with Toniebox 2 demonstrated these proof-of-concept capabilities:
 
@@ -890,6 +890,35 @@ No new HomeKit controls or configuration options are introduced. Physical qualif
 
 [PR #25](https://github.com/mitch7391/homebridge-toniebox/pull/25) records the implementation, corrective review and automated qualification.
 
+### ✅ Increment 8B.5D.1 - Individual Volume Command Coordination and Physical-State Confirmation (Complete)
+
+Authorised individual volume command coordination is now implemented internally, building on the volume authority and guarded MQTT transport established in C.1 and C.2.
+
+#### Implementation and safeguards
+
+- The trusted internal `requestSpeakerVolume` entry point uses the twelve-level normal-speaker mapping and integer-only floor quantisation. Explicit level permissions are checked after quantisation; outgoing physical qualification remains restricted to Levels 4 and 6.
+- Independent volume capability, credentials, speaker state and session authority are validated before command admission and publication.
+- Exact eligible live volume pairs can suppress redundant commands. Uncertain delivery prevents suppression using stale evidence.
+- Playback and volume share per-device command ownership, while account-level transport capacity is released independently of physical feedback.
+- A single absolute five-second deadline bounds the command. Successful broker acknowledgement and eligible post-invocation physical-state confirmation are required for a dispatched command to succeed.
+- Provisional pre-acknowledgement feedback, synchronous invalidation, cancellation and obsolete-operation protection preserve command authority and resource release.
+
+#### Qualification
+
+- **1,737 automated offline tests** overall, with no failures, cancellations, skips or TODOs.
+- **58 new focused regression cases** and **1,390 related regression tests** passed.
+- Three isolated negative controls demonstrated regression sensitivity to post-invocation ordering, broker acknowledgement and uncertain-delivery suppression protection.
+- Clean compilation, TypeScript typechecking, ESLint with zero warnings and Git whitespace validation.
+- GitHub Actions validation passed for the accepted implementation.
+
+#### Completion and production boundaries
+
+No new HomeKit controls, configuration options, dependencies, MQTT connections, subscriptions or polling are introduced. Existing Playback and Battery behaviour and default-disabled command behaviour remain unchanged.
+
+Physical-state confirmation logic has been qualified offline; no additional Raspberry Pi deployment or physical volume commissioning was performed. The C.1 soak deployment remains active. Combined playback and volume coordination and native HomeKit volume exposure remain outstanding.
+
+[PR #26](https://github.com/mitch7391/homebridge-toniebox/pull/26) records the implementation, review and automated qualification.
+
 ## Roadmap
 
 Here's the current plan for development:
@@ -931,7 +960,7 @@ Here's the current plan for development:
     - [x] **8B.5B:** Production volume architecture and implementation assessment
     - [x] **8B.5C.1:** Volume state and capability authority
     - [x] **8B.5C.2:** Guarded MQTT volume publishing transport
-    - [ ] **8B.5D.1:** Authorised volume command coordination and physical-state confirmation
+    - [x] **8B.5D.1:** Authorised volume command coordination and physical-state confirmation
     - [ ] **8B.5D.2:** Combined playback and volume command coordination
     - [ ] **8B.5E:** Native SmartSpeaker volume integration
     - [ ] **8B.5F:** Optional volume slider and configurable accessory presentation
@@ -940,9 +969,9 @@ Here's the current plan for development:
 
 Increment 8B remains incomplete. Guarded native SmartSpeaker playback actions and the Playback Switch are implemented and physically commissioned, completing Increment 8B.3. Native Battery telemetry, charging status and low-battery presentation are implemented and physically commissioned, completing Increment 8B.4. Playback commands remain disabled by default in normal Homebridge construction.
 
-Increment 8B.5 is now underway. Volume presentation research, physical volume-command research, production architecture assessment and the volume state, capability and guarded MQTT publishing implementations are complete.
+Increment 8B.5 is now underway. Volume presentation research, physical volume-command research, production architecture assessment and the volume state, capability, guarded MQTT publishing and individual volume command coordination implementations are complete.
 
-The next stage, Increment 8B.5D.1, introduces authorised individual volume command coordination and physical-state confirmation, followed by combined playback and volume handling, native SmartSpeaker volume integration and optional direct volume controls.
+The next stage, Increment 8B.5D.2, introduces combined playback and volume command coordination, followed by native SmartSpeaker volume integration and optional direct volume controls.
 
 Remaining work also includes configurable Playback Switch presentation, investigation of variable playback-state reporting latency, plugin settings and configuration UI improvements.
 
@@ -985,11 +1014,11 @@ Node.js 24 is recommended for development. Node.js 22.13.0 or newer is needed fo
 
 The backend, read-only SmartSpeaker, guarded playback controls and native Battery service have been physically commissioned with a real Toniebox 2 in isolated Raspberry Pi environments using Homebridge 2.4.0 and HAP-NodeJS 2.2.2. Playback-control commissioning required explicit trusted command enablement. Battery functionality was commissioned with playback commands both enabled and disabled.
 
-The latest offline-qualified production implementation, Increment 8B.5C.2, passes **1,679 automated offline tests**. The preceding Increment 8B.5C.1 passed **1,632 automated offline tests** and independent Raspberry Pi qualification passed all **584 focused regression tests**, together with compilation and TypeScript typechecking. C.2 has not undergone separate Raspberry Pi or physical-device qualification; the C.1 soak deployment remains active.
+The latest offline-qualified production implementation, Increment 8B.5D.1, passes **1,737 automated offline tests**. Increment 8B.5C.2 passed **1,679 automated offline tests**. Increment 8B.5C.1 passed **1,632 automated offline tests** and independent Raspberry Pi qualification passed all **584 focused regression tests**, together with compilation and TypeScript typechecking. C.2 and D.1 have not undergone separate Raspberry Pi or physical-device qualification; the C.1 soak deployment remains active.
 
 Separate volume research has demonstrated native HomeKit volume scene actions, optional direct volume presentation and guarded physical Toniebox 2 volume commands.
 
-Production volume state and capability authority and guarded MQTT volume publishing infrastructure are now implemented. Physical regression testing of existing Playback and Battery functionality was completed in C.1. Authorised volume command coordination, physical-state confirmation and HomeKit volume controls remain under development.
+Production volume state and capability authority, guarded MQTT volume publishing infrastructure and individual volume command coordination with physical-state confirmation logic are now implemented. Physical regression testing of existing Playback and Battery functionality was completed in C.1. Combined playback and volume coordination, HomeKit volume controls and physical qualification of the production volume command path remain under development.
 
 General installation compatibility, broader HomeKit functionality and long-term unattended reliability remain under development. This does not expand the declared compatibility ranges or establish physical validation across every supported Homebridge version.
 
@@ -1015,7 +1044,7 @@ Automated tests run offline using synthetic data, controlled fixtures and mocked
 
 Separate manual commissioning validated the backend against a real Toniebox 2 and Tonies Cloud in Increment 7A, followed by read-only SmartSpeaker presentation in Increment 8B.2, guarded playback controls in Increment 8B.3C and native Battery integration in Increment 8B.4C.
 
-Increment 8B.5A subsequently investigated volume presentation and physically demonstrated guarded volume commands through isolated commissioning implementations. Increment 8B.5C.1 established production volume state and capability authority and successfully completed physical regression testing of existing Playback and Battery functionality. Increment 8B.5C.2 established guarded production MQTT volume publishing infrastructure through offline qualification, without additional physical commissioning.
+Increment 8B.5A subsequently investigated volume presentation and physically demonstrated guarded volume commands through isolated commissioning implementations. Increment 8B.5C.1 established production volume state and capability authority and successfully completed physical regression testing of existing Playback and Battery functionality. Increment 8B.5C.2 established guarded production MQTT volume publishing infrastructure through offline qualification, without additional physical commissioning. Increment 8B.5D.1 added individual volume command coordination and physical-state confirmation logic through offline qualification, also without additional physical commissioning.
 
 These results should not be confused with the automated GitHub Actions tests or interpreted as completion of production volume control.
 

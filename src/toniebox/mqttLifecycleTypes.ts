@@ -51,6 +51,9 @@ export interface MqttLifecycle {
   /** Broker outcome only. The required session prevents reuse of retired delivery authority. */
   publishPlayback(routeId: string, action: PlaybackAction,
     options: { readonly session: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult>;
+  /** Private checks for the coordination owner. Each operation supplies a fresh signal. */
+  volumeSessionCurrent(session: number): boolean;
+  volumeInvoked(signal: AbortSignal): boolean;
   /** Private broker-only boundary. Deadline is absolute in the coordinator's monotonic clock domain. */
   publishVolume(grant: VolumeGrant, level: VolumeLevel,
     options: { readonly session: number; readonly deadline: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult>;

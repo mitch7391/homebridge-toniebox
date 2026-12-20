@@ -50,6 +50,7 @@ interface Attempt {
   session?: number;
 }
 interface Publication {
+  readonly operation?: AbortSignal;
   volume?: VolumePublication;
   readonly controller: AbortController;
   readonly resolve: (result: PlaybackPublishResult) => void;
@@ -106,6 +107,7 @@ class AccountMqttLifecycle implements MqttLifecycle {
   readonly #scheduler: NonNullable<MqttLifecycleOptions['scheduler']>;
   #status: MqttLifecycleStatus = { phase: 'idle', connected: false };
   #attempt?: Attempt;
+  readonly #invokedVolumes = new WeakSet<AbortSignal>();
   #publication?: Publication;
   #publicationCleanup = false;
   #preparation?: Preparation;
@@ -199,11 +201,20 @@ class AccountMqttLifecycle implements MqttLifecycle {
       return Promise.resolve(publishFailure('invalid-input'));
     }
   }
-  #volumeCurrent(attempt: Attempt, request: VolumePublication): boolean {
+  volumeInvoked(signal: AbortSignal): boolean {
+    return this.#invokedVolumes.has(signal);
+  }
+  volumeSessionCurrent(session: number): boolean {
+    const attempt = this.#attempt;
+    return !!attempt && this.#sessionCurrent(attempt, session);
+  }
+  #sessionCurrent(attempt: Attempt, session: number): boolean {
     const revision = attempt.revision;
     return revision !== undefined && this.#options.tokenProvider.isCurrentRevision(revision) === true
-      && this.#publication?.volume === request && this.#current(attempt) && this.#status.phase === 'ready'
-      && attempt.session === request.session && revision >= this.#desired && !request.signal.aborted
+      && this.#current(attempt) && this.#status.phase === 'ready' && attempt.session === session && revision >= this.#desired;
+  }
+  #volumeCurrent(attempt: Attempt, request: VolumePublication): boolean {
+    return this.#sessionCurrent(attempt, request.session) && this.#publication?.volume === request && !request.signal.aborted
       && !!VolumeAuthority.signal(this.#options.volume, request.grant, request.level, request.session);
   }
   #volumeChannel(attempt: Attempt, owner: VolumeAuthority): VolumeChannel {
@@ -215,6 +226,10 @@ class AccountMqttLifecycle implements MqttLifecycle {
         // Credential lifetime can elapse during the transport's deadline and tracing checks.
         if (!p || p.volume !== request || p.invoked || !this.#volumeCurrent(attempt, request)) {
           return false;
+        }
+        // Mark the caller's unique operation synchronously, without a callback into application code.
+        if (p.operation) {
+          this.#invokedVolumes.add(p.operation);
         }
         p.invoked = true;
         return true;
@@ -250,7 +265,7 @@ class AccountMqttLifecycle implements MqttLifecycle {
         return Promise.resolve(publishFailure('capacity'));
       }
       return new Promise<PlaybackPublishResult>(resolve => {
-        const p: Publication = { controller: new AbortController(), resolve, invoked: false };
+        const p: Publication = { controller: new AbortController(), resolve, invoked: false, operation: volume ? signal : undefined };
         this.#publication = p;
         try {
           const abort = (): void => this.#settlePublication(p, publishFailure('cancelled', p.invoked));

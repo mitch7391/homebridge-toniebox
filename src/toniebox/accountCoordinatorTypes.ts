@@ -66,6 +66,9 @@ export type PlaybackRequestFailure = PlaybackPublishFailure | 'insufficient-stat
 export type PlaybackRequestResult = { readonly ok: true; readonly outcome: 'already-satisfied' | 'confirmed' } | {
   readonly ok: false; readonly reason: PlaybackRequestFailure; readonly delivery: 'not-dispatched' | 'uncertain';
 };
+/** Broker acceptance is recorded separately on failure. Only confirmed means fresh physical evidence. */
+export type VolumeRequestResult = Extract<PlaybackRequestResult, { ok: true }>
+  | (Extract<PlaybackRequestResult, { ok: false }> & { readonly acknowledged: boolean });
 export interface AccountCoordinatorOptions {
   /** Trusted internal transport authorisation only. Absent in ordinary Homebridge operation. */
   readonly volumePermissions?: readonly import('./volumeGrant.js').VolumePermission[];
@@ -94,6 +97,9 @@ export interface AccountCoordinator {
   /** Concurrent callers share a run; caller abort cancels only its own wait. */
   discover(options?: { readonly signal?: AbortSignal }): Promise<CoordinatorResult>;
   getStatus(): CoordinatorStatus;
+  /** Private normal-speaker control. Absent without trusted Volume permissions. */
+  readonly requestSpeakerVolume?: (target: PlaybackTarget, percentage: number,
+    options?: { readonly signal?: AbortSignal }) => Promise<VolumeRequestResult>;
   /** Five-second bounded physical-state confirmation; no command queue or replay. */
   requestPlayback(target: PlaybackTarget, action: PlaybackAction,
     options?: { readonly signal?: AbortSignal }): Promise<PlaybackRequestResult>;
