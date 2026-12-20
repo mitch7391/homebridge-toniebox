@@ -4,6 +4,7 @@ import { VolumeAuthority } from './volumeGrant.js';
 import type { VolumeGrant, VolumeLevel } from './routingTypes.js';
 import type { VolumeChannel, VolumePublication } from './mqttTransportTypes.js';
 import { createMqttTransport } from './mqttTransport.js';
+import type { PlaybackBoundary } from './mqttTransportTypes.js';
 import type { MqttMessage, MqttStatus, MqttTransport, PlaybackAction, PlaybackPublishFailure, PlaybackPublishResult } from './mqttTransportTypes.js';
 import type { CredentialSnapshot, TokenManagerFailureKind, TokenManagerStatus } from './tokenManagerTypes.js';
 import type {
@@ -187,7 +188,7 @@ class AccountMqttLifecycle implements MqttLifecycle {
     }
   }
   publishPlayback(routeId: string, action: PlaybackAction,
-    options: { readonly session: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult> {
+    options: { readonly session: number; readonly signal?: AbortSignal; readonly boundary?: PlaybackBoundary }): Promise<PlaybackPublishResult> {
     return this.#publish(routeId, action, options);
   }
   publishVolume(grant: VolumeGrant, level: VolumeLevel,
@@ -237,7 +238,7 @@ class AccountMqttLifecycle implements MqttLifecycle {
     });
   }
   #publish(routeId: string, action: PlaybackAction | 'volume',
-    options: { readonly session: number; readonly signal?: AbortSignal },
+    options: { readonly session: number; readonly signal?: AbortSignal; readonly boundary?: PlaybackBoundary },
     volume?: Pick<VolumePublication, 'grant' | 'level' | 'deadline'>): Promise<PlaybackPublishResult> {
     try {
       if (!object(options)) {
@@ -302,8 +303,19 @@ class AccountMqttLifecycle implements MqttLifecycle {
             if (typeof publish !== 'function' || action === 'volume') {
               throw new Error('Invalid publisher');
             }
-            p.invoked = true;
-            pending = publish.call(transport, routeId, action, { signal: p.controller.signal });
+            const gate = options.boundary;
+            const boundary = gate && {
+              deadline: gate.deadline,
+              invoking: () => {
+                if (this.#publication !== p || p.invoked || !this.#sessionCurrent(attempt!, session) || !gate.invoking()) {
+                  return false;
+                }
+                p.invoked = true;
+                return true;
+              },
+            };
+            p.invoked = !boundary;
+            pending = publish.call(transport, routeId, action, { signal: p.controller.signal, boundary });
           }
           void Promise.resolve(pending).then(raw => {
             if (this.#publication !== p) {

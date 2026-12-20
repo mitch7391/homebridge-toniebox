@@ -37,6 +37,11 @@ export interface MqttTransportOptions {
   /** Trusted test seam; must remain inert until connect(). Never exposed by the adapter. */
   readonly clientFactory?: (builder: () => Duplex, options: IClientOptions) => MqttClient;
 }
+/** Internal coordinator handoff. No asynchronous work or controller callbacks at this gate. */
+export interface PlaybackBoundary {
+  readonly deadline: number;
+  invoking(): boolean;
+}
 export type PlaybackAction = 'play' | 'pause';
 export type PlaybackPublishFailure = 'invalid-input' | 'not-authorised' | 'not-ready' | 'capacity'
   | 'closed' | 'interrupted' | 'cancelled' | 'timeout' | 'invalid-acknowledgement'
@@ -70,7 +75,8 @@ export interface MqttConnectOptions {
 export interface MqttTransport {
   connect(credentials: MqttCredentials, routes: readonly MqttRoute[], options?: MqttConnectOptions): Promise<MqttResult>;
   /** Ready-only, QoS 1, non-retained. One pending request, 3s acknowledgement deadline; no replay. */
-  publishPlayback(routeId: string, action: PlaybackAction, options?: { readonly signal?: AbortSignal }): Promise<PlaybackPublishResult>;
+  publishPlayback(routeId: string, action: PlaybackAction,
+    options?: { readonly signal?: AbortSignal; readonly boundary?: PlaybackBoundary }): Promise<PlaybackPublishResult>;
   publishVolume(request: VolumePublication): Promise<PlaybackPublishResult>;
   getStatus(): MqttStatus;
   close(): void;

@@ -1,3 +1,4 @@
+import type { PlaybackBoundary } from './mqttTransportTypes.js';
 import type { MqttFailure, MqttMessage, MqttRoute, MqttTransport, MqttTransportOptions, PlaybackAction, PlaybackPublishResult } from './mqttTransportTypes.js';
 import type { VolumeAuthority } from './volumeGrant.js';
 import type { VolumeGrant, VolumeLevel } from './routingTypes.js';
@@ -50,7 +51,7 @@ export interface MqttLifecycle {
   getStatus(): MqttLifecycleStatus;
   /** Broker outcome only. The required session prevents reuse of retired delivery authority. */
   publishPlayback(routeId: string, action: PlaybackAction,
-    options: { readonly session: number; readonly signal?: AbortSignal }): Promise<PlaybackPublishResult>;
+    options: { readonly session: number; readonly signal?: AbortSignal; readonly boundary?: PlaybackBoundary }): Promise<PlaybackPublishResult>;
   /** Private checks for the coordination owner. Each operation supplies a fresh signal. */
   volumeSessionCurrent(session: number): boolean;
   volumeInvoked(signal: AbortSignal): boolean;

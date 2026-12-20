@@ -3,9 +3,10 @@ import type { AccountCoordinator, PlaybackTarget, ProductionInventory } from './
 import { PLUGIN_NAME } from './settings.js';
 
 export type ProductionReader = Pick<AccountCoordinator, 'getProductionInventory' | 'getDevice'>
-  & Partial<Pick<AccountCoordinator, 'requestPlayback'>>;
+  & Partial<Pick<AccountCoordinator, 'requestPlayback' | 'requestSpeakerVolume'>>;
 export interface PlaybackPresentationOptions { readonly enablePlaybackCommands?: boolean }
 interface PendingWrite {
+  readonly play: boolean;
   readonly target: PlaybackTarget;
   readonly controller: AbortController;
   readonly callback: (status: number | null) => void;
@@ -69,6 +70,7 @@ interface Entry {
   targetRecoveryPending?: boolean;
   switchRecoveryPending?: boolean; // Notification history only; GET/SET can independently clear HAP status.
   pending?: PendingWrite;
+  pause?: PendingWrite;
   failed: boolean;
   published?: boolean;
   outage?: Outage;
@@ -178,12 +180,12 @@ export class ProductionAccessories implements ProductionPresentation {
   }
   #ownsWrite(entry: Entry, pending: PendingWrite): boolean {
     const target = this.#commandTarget(entry);
-    return !this.#stopped && !entry.failed && entry.pending === pending && !!target
+    return !this.#stopped && !entry.failed && (entry.pending === pending || entry.pause === pending) && !!target
       && target.accountUuid === pending.target.accountUuid && target.routeId === pending.target.routeId
       && target.macAddress === pending.target.macAddress;
   }
   #finishWrite(entry: Entry, pending: PendingWrite, status: number | null): void {
-    if (entry.pending !== pending || pending.settled) {
+    if ((entry.pending !== pending && entry.pause !== pending) || pending.settled) {
       return;
     }
     pending.settled = true;
@@ -208,15 +210,20 @@ export class ProductionAccessories implements ProductionPresentation {
       this.#sync(entry);
       if (entry.pending === pending) {
         entry.pending = undefined;
+      } else if (entry.pause === pending) {
+        entry.pause = undefined;
       }
     }
   }
   #cancelWrite(entry: Entry): void {
+    if (entry.pause) {
+      this.#finishWrite(entry, entry.pause, this.#api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
     if (entry.pending) {
       this.#finishWrite(entry, entry.pending, this.#api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
   }
-  #write(entry: Entry, value: unknown, callback: (status: number | null) => void, fromSwitch = false): void {
+  #write(entry: Entry, value: unknown, callback: (status: number | null) => void, fromSwitch = false, connection?: object): void {
     const { HAPStatus: H } = this.#api.hap;
     const C = this.#api.hap.Characteristic.TargetMediaState;
     if (!this.#commands) {
@@ -228,13 +235,18 @@ export class ProductionAccessories implements ProductionPresentation {
     if (value === C.STOP) {
       callback(H.NOT_ALLOWED_IN_CURRENT_STATE); return;
     }
-    if (entry.pending) {
+    const priority = value === C.PAUSE && entry.pending?.play && !entry.pending.settled && this.#reader?.requestSpeakerVolume;
+    if (entry.pause || (entry.pending && !priority)) {
       callback(H.RESOURCE_BUSY); return;
     }
     // Reserve before invoking inventory getters or dependency callbacks.
     const pending: PendingWrite = { target: { accountUuid: '', routeId: '', macAddress: '' },
-      controller: new AbortController(), callback, settled: false };
-    entry.pending = pending;
+      controller: new AbortController(), callback, settled: false, play: value === C.PLAY };
+    if (priority) {
+      entry.pause = pending;
+    } else {
+      entry.pending = pending;
+    }
     try {
       const target = this.#commandTarget(entry);
       const reader = this.#reader, request = reader?.requestPlayback;
@@ -252,14 +264,16 @@ export class ProductionAccessories implements ProductionPresentation {
         const offline = this.#verifiedOffline(snapshot.observation);
         this.#assertControl(entry, snapshot);
         if (!this.#sameTarget(snapshot.target, pending.target)
-          || entry.pending !== pending || pending.settled) {
+          || (entry.pending !== pending && entry.pause !== pending) || pending.settled) {
           this.#finishWrite(entry, pending, H.SERVICE_COMMUNICATION_FAILURE); return;
         }
         if (offline) {
           this.#finishWrite(entry, pending, H.NOT_ALLOWED_IN_CURRENT_STATE); return;
         }
       }
-      const result = request.call(reader, { ...target }, value === C.PLAY ? 'play' : 'pause', { signal: pending.controller.signal });
+      const result = request.call(reader, { ...target }, value === C.PLAY ? 'play' : 'pause', {
+        signal: pending.controller.signal, accessory: entry.accessory, connection,
+      });
       void Promise.resolve(result).then(outcome => {
         let status: number | null = H.SERVICE_COMMUNICATION_FAILURE;
         if (outcome?.ok === true && ['confirmed', 'already-satisfied'].includes(outcome.outcome)) {
@@ -818,11 +832,11 @@ export class ProductionAccessories implements ProductionPresentation {
       }
       callback(null, value);
     });
-    target.on('set', (value, callback) => this.#write(entry, value, status => {
+    target.on('set', (value, callback, _context, connection) => this.#write(entry, value, status => {
       try {
         callback(status);
       } catch { /* Host callbacks never escape the adapter, including immediate rejection. */ }
-    }));
+    }, false, connection));
     target.updateValue(this.#unavailable()); // No desired physical state is known or commanded.
     if (this.#commands) {
       const playback = accessory.addService(S.Switch, 'Playback', 'playback');
@@ -839,7 +853,7 @@ export class ProductionAccessories implements ProductionPresentation {
         }
         callback(null, value);
       });
-      on.on('set', (value, callback) => {
+      on.on('set', (value, callback, _context, connection) => {
         const done = (status: number | null): void => {
           try {
             callback(status);
@@ -848,7 +862,7 @@ export class ProductionAccessories implements ProductionPresentation {
         if (typeof value !== 'boolean') {
           done(HAPStatus.INVALID_VALUE_IN_REQUEST); return;
         }
-        this.#write(entry, value ? C.TargetMediaState.PLAY : C.TargetMediaState.PAUSE, done, true);
+        this.#write(entry, value ? C.TargetMediaState.PLAY : C.TargetMediaState.PAUSE, done, true, connection);
       });
     }
     const battery = accessory.addService(S.Battery, 'Battery', 'battery');
@@ -889,7 +903,7 @@ export class ProductionAccessories implements ProductionPresentation {
   }
   #sync(entry: Entry): void {
     try {
-      if (entry.pending && !entry.pending.settled && !this.#ownsWrite(entry, entry.pending)) {
+      if ([entry.pending, entry.pause].some(p => p && !p.settled && !this.#ownsWrite(entry, p))) {
         this.#cancelWrite(entry);
       }
       const route = this.#route(entry);
@@ -982,9 +996,9 @@ export class ProductionAccessories implements ProductionPresentation {
     }
     this.#epoch = {};
     for (const entry of this.#entries.values()) {
-      if (entry.pending && !entry.pending.settled) {
+      if (entry.pending || entry.pause) {
         try {
-          if (!this.#ownsWrite(entry, entry.pending)) {
+          if ([entry.pending, entry.pause].some(p => p && !p.settled && !this.#ownsWrite(entry, p))) {
             this.#cancelWrite(entry);
           }
         } catch {
