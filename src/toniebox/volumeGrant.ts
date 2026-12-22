@@ -53,17 +53,26 @@ export class VolumeAuthority {
     Object.freeze(this);
   }
 
+  #eligible({ routeId, householdId, accountUuid, macAddress }: VolumePermission): boolean {
+    const route = this.#plan.routes.find(r => r.routeId === routeId);
+    return this.#current() && this.#plan.lane === 'production'
+      && this.#plan.accountUuid === accountUuid && route?.householdId === householdId && route.macAddress === macAddress
+      && route.identity.product === normalSpeaker.product && route.identity.generation === normalSpeaker.generation
+      && this.#state.getVolumeCapability(routeId) === normalSpeaker;
+  }
+
+  /** Installation scope only. Does not confer session, output or level permission. */
+  configured(routeId: string): boolean {
+    return this.#permissions.some(p => p.routeId === routeId && this.#eligible(p));
+  }
+
   /** Revoke before abort listeners can reenter. Never recycle a grant across sessions or withdrawals. */
   refresh(session?: number): void {
     const retired: AbortController[] = [];
     for (const permission of this.#permissions) {
-      const { routeId, householdId, accountUuid, macAddress } = permission;
+      const { routeId } = permission;
       const old = this.#entries.get(routeId);
-      const route = this.#plan.routes.find(r => r.routeId === routeId);
-      const eligible = session !== undefined && this.#current() && this.#plan.lane === 'production'
-        && this.#plan.accountUuid === accountUuid && route?.householdId === householdId && route.macAddress === macAddress
-        && route.identity.product === normalSpeaker.product && route.identity.generation === normalSpeaker.generation
-        && this.#state.getVolumeCapability(routeId) === normalSpeaker;
+      const eligible = session !== undefined && this.#eligible(permission);
       if (old && (!eligible || old.session !== session)) {
         this.#entries.delete(routeId);
         retired.push(old.controller);

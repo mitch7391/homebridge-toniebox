@@ -103,6 +103,12 @@ export interface AccountCoordinator {
   /** Concurrent callers share a run; caller abort cancels only its own wait. */
   discover(options?: { readonly signal?: AbortSignal }): Promise<CoordinatorResult>;
   getStatus(): CoordinatorStatus;
+  /** Undefined outside trusted route scope. A hold is presentation-only, never a command grant. */
+  getSpeakerVolumePresentation(routeId: string): {
+    readonly current: boolean;
+    readonly validForMs: number;
+    readonly hold?: { readonly order: number; readonly session: number; readonly remainingMs: number };
+  } | undefined;
   /** Private normal-speaker control. Absent without trusted Volume permissions. */
   readonly requestSpeakerVolume?: (target: PlaybackTarget, percentage: number,
     options?: CommandOptions) => Promise<VolumeRequestResult>;

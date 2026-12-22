@@ -75,6 +75,8 @@ interface Slot {
   state: BackendState;
   lifecycle?: MqttLifecycle;
   volume?: VolumeAuthority;
+  // Only the identities of eligible pre-cutover readings. The presentation owns the displayed value.
+  volumeHold?: { until: number; readings: Map<string, { order: number; session: number }> };
   status: MqttLifecycleStatus;
 }
 const validTargetText = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 256 && !/\s/u.test(v);
@@ -1044,6 +1046,13 @@ class Coordinator implements AccountCoordinator {
             c.production?.volume?.refresh();
             this.#cancelCommands('invalidated');
           }
+          if (this.requestSpeakerVolume && (snapshot.status.access === 'expired' || snapshot.status.access === 'unavailable'
+            || snapshot.status.renewal === 'attention-required' || snapshot.status.renewal === 'stopped')) {
+            if (c.production) {
+              c.production.volumeHold = undefined;
+              this.#productionNotice('transport', () => this.#current(c));
+            }
+          }
           const grant = snapshot.grant;
           const key = grant ? JSON.stringify([snapshot.revision, grant.kind, grant.outcome, grant.accessChanged]) : '';
           if (key !== grantKey) {
@@ -1136,6 +1145,13 @@ class Coordinator implements AccountCoordinator {
       }
     }
     const changed = slot.state.setVolumeInventory(qualified, shutdown);
+    if (changed && slot.volumeHold) {
+      for (const id of slot.volumeHold.readings.keys()) {
+        if (!qualified.has(id) || shutdown.has(id)) {
+          slot.volumeHold.readings.delete(id);
+        }
+      }
+    }
     slot.volume?.refresh(slot.status.session);
     return changed;
   }
@@ -1172,6 +1188,16 @@ class Coordinator implements AccountCoordinator {
         }
         try {
           const status = safeStatus(raw);
+          if (slot.volume && status.replacement === 'proactive' && status.phase === 'connecting' && slot.status.connected) {
+            const readings = new Map<string, { order: number; session: number }>();
+            for (const { routeId } of plan.routes) {
+              const old = slot.state.getDevice(routeId);
+              if (old?.volume.speaker && old.volume.percentage !== undefined && old.state.volume.percentage && slot.volume.get(routeId)) {
+                readings.set(routeId, { order: old.state.volume.percentage, session: old.transport.session });
+              }
+            }
+            slot.volumeHold = { until: this.#now() + 10000, readings };
+          }
           const accepted = bound.binding.onStatus(status);
           if (!accepted.accepted) {
             if (accepted.reason === 'stale') {
@@ -1180,6 +1206,9 @@ class Coordinator implements AccountCoordinator {
             throw new Error('State contract');
           }
           const newSession = status.phase === 'ready' && slot.status.session !== status.session;
+          if (status.replacement !== 'proactive' || (status.phase !== 'connecting' && status.phase !== 'ready')) {
+            slot.volumeHold = undefined;
+          }
           slot.status = status;
           slot.volume?.refresh(status.session);
           for (const p of [...this.#commands.values(), ...this.#speakers.values()]) {
@@ -1218,6 +1247,18 @@ class Coordinator implements AccountCoordinator {
       onMessage: message => {
         if (live()) {
           const applied = bound.binding.onMessage(message);
+          // A rejected malformed report can arrive before the new session has anything to invalidate.
+          // Retire the hold synchronously, even if a later receipt coalesces into the same refresh.
+          if (slot.volumeHold?.readings.has(message.routeId) && message.session === slot.status.session) {
+            const mac = slot.plan.routes.find(r => r.routeId === message.routeId)?.macAddress;
+            const base = 'external/toniebox/' + mac + '/';
+            const malformed = !applied.accepted && applied.reason === 'invalid-message'
+              && [base + 'volume/state', base + 'metrics/headphones', base + 'online-state'].includes(message.topic);
+            if (malformed || applied.volumeInvalidation !== undefined || (applied.accepted && message.topic === base + 'volume/state')) {
+              slot.volumeHold.readings.delete(message.routeId);
+              this.#productionNotice('observation', () => live() && c.production === slot && slot.status.session === message.session);
+            }
+          }
           if (applied.accepted && plan.lane === 'production'
             && (message.topic.endsWith('/online-state') || message.topic.endsWith('/metrics/headphones'))) {
             const route = plan.routes.find(r => r.routeId === message.routeId);
@@ -1567,6 +1608,27 @@ class Coordinator implements AccountCoordinator {
         ...(route.identity.name === undefined ? {} : { displayName: route.identity.name }),
       }))),
     });
+  }
+
+  getSpeakerVolumePresentation(routeId: string) {
+    const slot = this.#context?.production;
+    if (this.#options.enablePlaybackCommands !== true || !slot?.volume?.configured(routeId)) {
+      return undefined;
+    }
+    const { session } = slot.status;
+    const current = session !== undefined && slot.lifecycle?.volumeSessionCurrent(session) === true;
+    const token = this.#tokens.getStatus();
+    const validForMs = Math.min(2147483647, token.accessRemainingMs ?? 0);
+    const hold = slot.volumeHold;
+    const reading = hold?.readings.get(routeId);
+    if (hold && reading && (current || slot.status.phase === 'connecting')) {
+      const remainingMs = Math.min(validForMs, hold.until - this.#now());
+      if (remainingMs > 0 && (token.access === 'usable' || token.access === 'expiring')
+        && token.renewal !== 'attention-required' && token.renewal !== 'stopped') {
+        return { current, validForMs, hold: { ...reading, remainingMs } };
+      }
+    }
+    return { current, validForMs };
   }
 
   getVolumeCapability(routeId: string): VolumeCapability | undefined {
