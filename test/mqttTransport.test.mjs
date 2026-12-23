@@ -1573,7 +1573,7 @@ const permission = (patch = {}) => ({
   ...routes[0], accountUuid: credentials.uuid, householdId: 'SYNTHETIC_HOUSE', levels: [4, 6], ...patch,
 });
 const second = permission({ routeId: 'SYNTHETIC_OTHER', macAddress: 'SYNTHETIC-OTHER', levels: [1, 12] });
-async function volumeFixture(t, { permissions = [permission()], playback = false, policy, mutate, both = false } = {}) {
+async function volumeFixture(t, { permissions = [permission()], playback = false, policy, mutate, both = false, onProductionChange } = {}) {
   const { createAccountCoordinator } = await import('../dist/toniebox/accountCoordinator.js');
   const { createMqttLifecycle } = await import('../dist/toniebox/mqttLifecycle.js');
   const { createTokenManager } = await import('../dist/toniebox/tokenManager.js');
@@ -1607,7 +1607,7 @@ async function volumeFixture(t, { permissions = [permission()], playback = false
     boxes.push(box(second));
   }
   const c = createAccountCoordinator({
-    volumePermissions: permissions, enablePlaybackCommands: playback, policy, clock, scheduler,
+    volumePermissions: permissions, enablePlaybackCommands: playback, policy, clock, scheduler, onProductionChange,
     authClient: {
       login: async () => renewalOffline ? { ok: false, error: { kind: 'transport' } } : tokens('SYNTHETIC_A'),
       refresh: async () => renewalOffline ? { ok: false, error: { kind: 'transport' } } : refreshFailure
@@ -1646,7 +1646,12 @@ async function volumeFixture(t, { permissions = [permission()], playback = false
       return lifecycle;
     },
   });
+  const presentations = [];
   t.after(async () => {
+    // Match PlatformRuntime.stop. The display owns its expiry timers independently of MQTT.
+    for (const presentation of presentations) {
+      presentation.stop();
+    }
     c.stop(); await flush();
     assert.equal(jobs.size, 0);
     assert.ok(wires.every(wire => wire.socket.readyState === 3));
@@ -1659,6 +1664,7 @@ async function volumeFixture(t, { permissions = [permission()], playback = false
   const session = () => lane().getStatus().session;
   assert.equal(session(), 1);
   return {
+    presentations, presentationTiming: { now: () => time, schedule: scheduler.schedule },
     c, wires, lanes, jobs, calls, boxes, subscriptions, grant, session, lane,
     wire: () => wires.at(-1),
     volume: (level = 4, g = grant(), options = {}) => lane().publishVolume(g, level, { session: session(), deadline: time + 5000, ...options }),
@@ -2692,55 +2698,64 @@ async function combinedFixture(t, options = {}) {
 }
 const setLow = { level: 4 }, startPlay = { action: 'start' }, pauseNow = { action: 'pause' };
 
-async function dispatchFixture(t, f) {
+async function nativeHost(t, f, enabled = true) {
   const { ProductionAccessories } = await import('../dist/productionAccessories.js');
   const { PlatformAccessory } = await import('../node_modules/homebridge/dist/platformAccessory.js');
   const hap = require('@homebridge/hap-nodejs');
-  const { Service: S, Characteristic: C } = hap;
-  let accessory;
+  const accessories = [];
   const api = { hap, platformAccessory: PlatformAccessory, publishExternalAccessories(_plugin, list) {
-    [accessory] = list;
+    accessories.push(...list);
   } };
-  const manager = new ProductionAccessories(api, f.c, assert.fail, {}, { enablePlaybackCommands: true });
-  t.after(() => manager.stop());
-  manager.refresh(); await flush();
+  const manager = new ProductionAccessories(api, f.c, assert.fail, f.presentationTiming, { enablePlaybackCommands: enabled });
+  f.presentations.push(manager);
+  f.observePresentation?.(() => manager.refresh());
+  const refresh = async () => {
+    manager.refresh(); await flush();
+  };
+  await refresh();
+  return { hap, manager, accessories, refresh };
+}
+
+async function dispatchFixture(t, f) {
+  const host = await nativeHost(t, f);
+  const { hap, accessories: [accessory] } = host;
+  const { Service: S, Characteristic: C } = hap;
   const server = accessory._associatedHAPAccessory;
   server.aid = 1;
   const speakerService = accessory.getService(S.SmartSpeaker);
-  assert.equal(speakerService.testCharacteristic(C.Volume), false);
+  assert.equal(speakerService.testCharacteristic(C.Volume), true);
   const target = speakerService.getCharacteristic(C.TargetMediaState);
   const control = accessory.getService(S.Switch).getCharacteristic(C.On);
-  const volume = speakerService.addCharacteristic(new C.Volume());
+  const volume = speakerService.getCharacteristic(C.Volume);
   const calls = [], callbacks = [], cache = [];
-  // Only this synthetic accessory has a Volume SET. Production TargetMediaState and Switch remain unmodified.
-  const bind = characteristic => characteristic.on('set', (value, callback, _context, connection) => {
-    calls.push(value);
-    void f.request(value, { accessory, connection }).then(outcome => {
-      callback(outcome.ok ? null : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-      cache.push(characteristic.value);
-      const actual = f.c.getDevice(main.routeId)?.state.topics['volume/state']?.value.hardwarePercentage;
-      if (actual !== undefined) {
-        characteristic.updateValue(actual);
-      }
-    });
-  });
-  bind(volume);
+  // Keep the pre-existing test-only competing intent. Native Volume now uses the real production setter.
   const alternative = accessory.addService(S.Lightbulb, 'Test', 'fixture').getCharacteristic(C.Brightness);
-  bind(alternative);
+  alternative.on('set', (value, callback, _context, connection) => {
+    void f.request(value, { accessory, connection }).then(outcome => callback(outcome.ok ? null : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE));
+  });
   for (const [i, ch] of [target, volume, control, alternative].entries()) {
     ch.iid = i + 2;
-    const handler = ch.listeners('set')[0];
+    const [handler] = ch.listeners('set');
+    assert.equal(typeof handler, 'function');
     ch.removeListener('set', handler);
-    ch.on('set', (value, done, context, connection) => handler(value, status => {
-      callbacks.push(ch.iid);
-      done(status);
-    }, context, connection));
+    ch.on('set', (value, done, context, connection) => {
+      if (ch === volume) {
+        calls.push(value);
+      }
+      handler(value, status => {
+        callbacks.push(ch.iid);
+        done(status);
+        if (ch === volume) {
+          cache.push(ch.value);
+        }
+      }, context, connection);
+    });
   }
   const dispatch = (rows, connection) => new Promise(resolve => {
     server.handleSetCharacteristics(connection, { characteristics: rows.map(([iid, value]) => ({ aid: 1, iid, value })) },
       (error, response) => resolve(error ?? Object.fromEntries(response.characteristics.map(c => [c.iid, c.status]))));
   });
-  return { dispatch, calls, callbacks, volume, cache, target, control };
+  return { ...host, accessory, speakerService, dispatch, calls, callbacks, volume, cache, target, control };
 }
 for (const order of ['Volume first', 'Play first', 'Switch first']) {
   test('D2 actual HAP ordered ' + order, async t => {
@@ -3216,4 +3231,411 @@ test('D2 bounded priority is exclusive and expires without waiting for blocked c
   f.advance(5000, false); f.ack(); await flush();
   assert.equal((await p).delivery, 'uncertain');
   assert.deepEqual(await q, publishFailed('timeout')); assert.deepEqual(f.sent(), [setLow]);
+});
+
+// Native SmartSpeaker tests use production SET/GET and production coordinator notices.
+async function nativeFixture(t, options = {}) {
+  let observer;
+  const f = await combinedFixture(t, { ...options, onProductionChange: () => observer?.() });
+  f.observePresentation = refresh => {
+    observer = refresh;
+  };
+  const h = await dispatchFixture(t, f);
+  const write = value => h.dispatch([[3, value]], {});
+  const scene = (value = 25, first = false) => h.dispatch(first ? [[3, value], [2, 0]] : [[2, 0], [3, value]], {});
+  const unavailable = async () => {
+    await flush();
+    assert.equal(h.volume.statusCode, h.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await assert.rejects(h.volume.handleGetRequest({}), error => error === h.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  };
+  return { ...f, ...h, write, scene, unavailable };
+}
+
+test('E disabled commands omit Volume even when the coordinator has route permission', async t => {
+  const f = await combinedFixture(t);
+  const { hap, accessories: [box] } = await nativeHost(t, f, false);
+  const service = box.getService(hap.Service.SmartSpeaker);
+  assert.equal(service.testCharacteristic(hap.Characteristic.Volume), false);
+  assert.ok(box.getService(hap.Service.Battery)); assert.equal(box.getService(hap.Service.Switch), undefined);
+  assert.deepEqual(f.sent(), []);
+});
+
+for (const mode of ['playback only', 'no playback authorisation', 'different route', 'state only', 'conflict']) {
+  test('E fail closed registration ' + mode, async t => {
+    const options = {};
+    if (mode === 'playback only') {
+      options.permissions = [];
+    } else if (mode === 'no playback authorisation') {
+      options.playback = false;
+    } else if (mode === 'different route') {
+      options.permissions = [other];
+    } else if (mode === 'state only') {
+      options.policy = { rules: [{ product: 'tb2', generation: 'tng', family: 'toniebox-2',
+        decision: 'validated', protocol: 'ici-seven-state-topics', evidence: 'SYNTHETIC' }] };
+    }
+    const f = await combinedFixture(t, options);
+    if (mode === 'conflict') {
+      f.boxes[0].generation = undefined;
+      await f.c.discover(); await flush();
+    }
+    const { hap, accessories, refresh } = await nativeHost(t, f);
+    if (mode === 'conflict') {
+      assert.equal(f.c.getProductionInventory().authority, 'last-known');
+      assert.equal(accessories.length, 0);
+      f.boxes[0].generation = 'tng'; await f.c.discover(); await refresh();
+    }
+    const speaker = accessories[0].getService(hap.Service.SmartSpeaker);
+    assert.equal(speaker.testCharacteristic(hap.Characteristic.Volume), mode === 'conflict');
+    assert.deepEqual(f.sent(), []);
+  });
+}
+
+test('E native properties, stable service and UUID, repeated refresh and independent Battery', async t => {
+  const f = await combinedFixture(t);
+  const { hap, accessories, refresh } = await nativeHost(t, f);
+  const { Service: S, Characteristic: C } = hap;
+  const [box] = accessories, speaker = box.getService(S.SmartSpeaker), volume = speaker.getCharacteristic(C.Volume);
+  const { productionAccessoryUuid } = await import('../dist/productionAccessories.js');
+  assert.equal(box.UUID, productionAccessoryUuid({ hap }, main.accountUuid, main.macAddress));
+  assert.equal(speaker.isPrimaryService, true);
+  assert.equal(volume.props.format, 'uint8'); assert.equal(volume.props.unit, 'percentage');
+  assert.deepEqual([volume.props.minValue, volume.props.maxValue, volume.props.minStep], [0, 100, 1]);
+  assert.deepEqual([...volume.props.perms].sort(), ['ev', 'pr', 'pw']);
+  assert.equal(speaker.testCharacteristic(C.Mute), false);
+  assert.equal(speaker.testCharacteristic(C.VolumeSelector), false);
+  f.send('metrics/battery', { percent: 42, status: 'charging' }); f.read(); await refresh(); await refresh();
+  assert.equal(accessories.length, 1); assert.equal(box.getService(S.SmartSpeaker), speaker);
+  assert.equal(speaker.characteristics.filter(ch => ch.UUID === C.Volume.UUID).length, 1);
+  assert.equal(volume.listenerCount('set'), 1); assert.equal(volume.listenerCount('get'), 1);
+  assert.equal(box.services.length, 4);
+  const battery = box.getService(S.Battery);
+  assert.ok(box.getServiceById(S.Switch, 'playback').linkedServices.includes(battery));
+  assert.equal(await battery.getCharacteristic(C.BatteryLevel).handleGetRequest(), 42);
+  assert.equal(await battery.getCharacteristic(C.ChargingState).handleGetRequest(), C.ChargingState.CHARGING);
+  assert.equal(await volume.handleGetRequest({}), 22);
+});
+
+test('E absent, percentage-only, zero, fractional, nonstandard, level-only and actual recovery', async t => {
+  const f = await nativeFixture(t);
+  await f.unavailable();
+  for (const [payload, expected] of [
+    [{ hardwarePercentage: 0 }, 0], [{ hardwarePercentage: 14.49 }, 14], [{ hardwarePercentage: 14.5 }, 15],
+    [{ hardwarePercentage: 71, level: 9 }, 71], [{ hardwarePercentage: 100 }, 100],
+  ]) {
+    f.read(payload); await flush(); assert.equal(f.volume.value, expected);
+    assert.equal(await f.volume.handleGetRequest({}), expected);
+    assert.equal(f.c.getDevice(main.routeId).volume.percentage, payload.hardwarePercentage);
+  }
+  f.read({ level: 9 }); await f.unavailable();
+  f.read(); await flush(); assert.equal(f.volume.value, 22); assert.equal(f.volume.statusCode, 0);
+  assert.deepEqual(f.sent(), []);
+});
+
+for (const mode of ['malformed', 'contradictory duplicate', 'headphones', 'unsafe', 'partial output', 'invalid output', 'shutdown']) {
+  test('E immediate authority loss and same-value recovery ' + mode, async t => {
+    const f = await nativeFixture(t);
+    f.read(); await flush();
+    const events = [];
+    f.volume.on('change', event => events.push(event.newValue));
+    switch (mode) {
+    case 'malformed': f.read({ hardwarePercentage: 101 }); break;
+    case 'contradictory duplicate': f.read(highPair, { dup: true }); break;
+    case 'headphones': f.output({ ...speaker, connected: [{}] }); break;
+    case 'unsafe': f.output({ speaker: { output: false }, connected: [] }); break;
+    case 'partial output': f.output({ connected: [] }); break;
+    case 'invalid output': f.output({ speaker: 'bad' }); break;
+    case 'shutdown': f.online('offline'); break;
+    }
+    await f.unavailable();
+    if (mode === 'shutdown') {
+      f.online(); f.output(speaker, { retain: true }); f.read(); await f.unavailable();
+    }
+    f.output(); f.read(); await flush();
+    assert.equal(f.volume.value, 22); assert.equal(f.volume.statusCode, 0); assert.deepEqual(events, [22]);
+    f.read(); await flush(); assert.deepEqual(events, [22]); assert.deepEqual(f.sent(), []);
+  });
+}
+
+for (const mode of ['expiry', 'offline', 'invalid output', 'invalid Volume', 'headphones', 'level only', 'changed', 'same', 'disconnected']) {
+  test('E proactive presentation hold ' + mode, async t => {
+    const f = await nativeFixture(t);
+    f.read(); await flush(); assert.equal(f.volume.value, 22);
+    f.advance(240000); await flush(); assert.equal(f.session(), 2);
+    assert.equal(await f.volume.handleGetRequest({}), 22);
+    assert.notEqual((await f.write(40))[3], 0); assert.deepEqual(f.sent(), []);
+    f.advance(9999); assert.equal(await f.volume.handleGetRequest({}), 22);
+    switch (mode) {
+    case 'expiry': f.advance(1); break;
+    case 'offline': f.online('offline'); break;
+    case 'invalid output': f.output({ speaker: 'bad' }); break;
+    case 'invalid Volume': f.read({ hardwarePercentage: -1 }); break;
+    case 'level only': f.read({ level: 9 }); break;
+    case 'headphones': f.output({ ...speaker, connected: [{}] }); break;
+    case 'disconnected': f.wire().client.emit('close'); break;
+    default:
+      f.ready(main, { retain: true }); f.read(mode === 'changed' ? highPair : lowPair, { retain: true });
+      await flush(); f.advance(1); await flush();
+      assert.equal(await f.volume.handleGetRequest({}), mode === 'changed' ? 40 : 22);
+      return;
+    }
+    await f.unavailable();
+  });
+}
+
+test('E credentials expiring without replacement cannot keep an authoritative read', async t => {
+  const f = await nativeFixture(t);
+  f.read(); f.offlineRenewal(); f.advance(240000); await flush(); f.advance(30000); await flush();
+  f.advance(29999); await flush(); assert.equal(await f.volume.handleGetRequest({}), 22);
+  f.advance(1); await f.unavailable();
+  assert.notEqual((await f.write(40))[3], 0); assert.deepEqual(f.sent(), []);
+});
+
+test('E retained route with capability withdrawal and same-owner recovery preserves characteristic', async t => {
+  const f = await nativeFixture(t);
+  f.read(); await flush(); f.boxes[0].generation = undefined; await f.c.discover();
+  await f.unavailable();
+  const scene = await f.scene();
+  assert.notEqual(scene[2], 0); assert.notEqual(scene[3], 0); assert.deepEqual(f.sent(), []);
+  f.boxes[0].generation = 'tng'; await f.c.discover(); await f.unavailable();
+  f.ready(); f.read(); await flush();
+  assert.equal(f.speakerService.getCharacteristic(f.hap.Characteristic.Volume), f.volume);
+  assert.equal(f.volume.statusCode, 0); assert.equal(f.volume.value, 22);
+});
+
+// All-level permissions below exist solely in the synthetic fixture.
+const nominal = [6, 8, 14, 22, 30, 40, 50, 60, 70, 80, 90, 100];
+const syntheticLevels = { permissions: [permission({ levels: nominal.map((_, i) => i + 1) })] };
+for (const [index, percentage] of nominal.entries()) {
+  test('E synthetic nominal level ' + (index + 1), async t => {
+    const f = await nativeFixture(t, syntheticLevels);
+    const result = f.write(percentage);
+    await flush(); assert.deepEqual(f.sent(), [{ level: index + 1 }]);
+    await f.accept(); assert.deepEqual(f.callbacks, []);
+    f.read({ level: index + 1, hardwarePercentage: percentage });
+    assert.deepEqual(await result, { 3: 0 });
+    assert.deepEqual(f.callbacks, [3]); assert.equal(f.volume.value, percentage); assert.equal(f.sent().length, 1);
+  });
+}
+
+test('E quantised callback caches 35 before authoritative 30 with no recursive SET', async t => {
+  const f = await nativeFixture(t, syntheticLevels);
+  const result = f.write(35);
+  await flush(); assert.deepEqual(f.sent(), [{ level: 5 }]);
+  f.read({ level: 5, hardwarePercentage: 30 }); await flush(); assert.deepEqual(f.callbacks, []);
+  await f.accept(); assert.deepEqual(await result, { 3: 0 });
+  assert.deepEqual(f.cache, [35]); assert.equal(f.volume.value, 30);
+  assert.deepEqual(await f.write(35), { 3: 0 });
+  assert.equal(f.volume.value, 30); assert.deepEqual(f.callbacks, [3, 3]);
+  assert.deepEqual(f.calls, [35, 35]); assert.deepEqual(f.sent(), [{ level: 5 }]);
+});
+
+test('E exact suppression still reconciles after HAP caching', async t => {
+  const f = await nativeFixture(t);
+  f.read(); await flush();
+  assert.deepEqual(await f.write(29), { 3: 0 });
+  assert.deepEqual(f.cache, [29]); assert.equal(f.volume.value, 22);
+  assert.deepEqual(f.sent(), []); assert.deepEqual(f.callbacks, [3]);
+});
+
+for (const value of [0, 1, 2, 3, 4, 5, 22.5, 30, 35, 70, 100]) {
+  test('E rejected target ' + value + ' cannot substitute an allowed level', async t => {
+    const f = await nativeFixture(t);
+    f.read(); await flush();
+    const result = await f.write(value);
+    assert.notEqual(result[3], 0); assert.deepEqual(f.calls, [value]); assert.deepEqual(f.callbacks, [3]);
+    assert.equal(f.volume.value, 22); assert.deepEqual(f.sent(), []);
+  });
+}
+
+test('E retained exact state requires publication and broker alone leaves both callbacks pending', async t => {
+  const f = await nativeFixture(t);
+  f.read(lowPair, { retain: true }); await flush(); assert.equal(f.volume.value, 22);
+  const p = f.scene(); await f.accept();
+  assert.deepEqual(f.sent(), [setLow]); assert.deepEqual(f.callbacks, []);
+  f.read(lowPair, { retain: true }); await flush(); assert.deepEqual(f.callbacks, []);
+  f.advance(5000); const response = await p;
+  assert.notEqual(response[3], 0); assert.notEqual(response[2], 0);
+  assert.equal(f.volume.value, 22); assert.deepEqual(f.callbacks.sort(), [2, 3]); assert.deepEqual(f.sent(), [setLow]);
+});
+
+for (const mode of ['contradiction', 'partial', 'malformed', 'headphones', 'disconnect', 'cancel', 'replace', 'missing ACK', 'expire']) {
+  test('E native combined failure ' + mode, async t => {
+    const f = await nativeFixture(t);
+    f.read(highPair); await flush();
+    const p = f.scene(); await flush(); f.read();
+    switch (mode) {
+    case 'contradiction': f.read(highPair); break;
+    case 'partial': f.read({ hardwarePercentage: 31 }); break;
+    case 'malformed': f.read({ hardwarePercentage: -1 }); break;
+    case 'headphones': f.output({ ...speaker, connected: [{}] }); break;
+    case 'disconnect': f.wire().client.emit('close'); break;
+    case 'cancel': f.manager.stop(); break;
+    case 'replace': f.c.setCredentials({ username: 'SYNTHETIC_NEXT', password: 'SYNTHETIC' }); break;
+    case 'missing ACK': f.advance(3000); break;
+    case 'expire': f.advance(5000, false); f.ack(); break;
+    }
+    const result = await p;
+    assert.notEqual(result[2], 0); assert.notEqual(result[3], 0);
+    if (mode === 'contradiction' || mode === 'partial') {
+      assert.equal(f.volume.value, mode === 'partial' ? 31 : 40);
+    }
+    if (mode !== 'replace' && mode !== 'disconnect') {
+      f.read(); await flush();
+    }
+    assert.deepEqual(f.callbacks.sort(), [2, 3]); assert.deepEqual(f.sent(), [setLow]);
+  });
+}
+
+for (const first of [false, true]) {
+  test('E production batch ordered ' + (first ? 'Volume first' : 'Play first'), async t => {
+    const f = await nativeFixture(t);
+    const result = f.scene(29, first);
+    await flush(); assert.deepEqual(f.sent(), [setLow]); assert.deepEqual(f.callbacks, []);
+    await f.accept(); assert.deepEqual(f.sent(), [setLow]); assert.deepEqual(f.callbacks, []);
+    f.read(); await flush(); assert.deepEqual(f.sent(), [setLow, startPlay]);
+    assert.deepEqual(f.callbacks, [3]); assert.equal(f.volume.value, 22);
+    await f.accept(); f.media(false); assert.deepEqual(await result, { 2: 0, 3: 0 });
+    assert.deepEqual(f.callbacks, [3, 2]);
+  });
+}
+
+for (const elapsed of [4000, 4001]) {
+  test('E native shared deadline ' + elapsed, async t => {
+    const f = await nativeFixture(t);
+    const p = f.scene(); await f.accept(); f.advance(elapsed); f.read(); await flush();
+    if (elapsed === 4000) {
+      assert.deepEqual(f.sent(), [setLow, startPlay]); await f.accept(); f.advance(1000);
+    } else {
+      assert.deepEqual(f.sent(), [setLow]);
+    }
+    const response = await p;
+    assert.equal(response[3], 0); assert.notEqual(response[2], 0);
+    assert.deepEqual(f.callbacks, [3, 2]); assert.equal(f.volume.value, 22);
+  });
+}
+
+for (const mode of ['offline', 'newer', 'session', 'nested write', 'pause']) {
+  test('E callback reentrancy ' + mode, async t => {
+    const f = await nativeFixture(t);
+    f.read(); await flush();
+    let nested;
+    f.volume.once('change', event => {
+      assert.equal(event.newValue, 29);
+      if (mode === 'offline') {
+        f.online('offline');
+      } else if (mode === 'newer') {
+        f.read(highPair);
+      } else if (mode === 'session') {
+        f.wire().client.emit('close');
+      } else if (mode === 'pause') {
+        nested = f.dispatch([[4, false]], {});
+      } else {
+        nested = f.write(40);
+      }
+    });
+    const result = mode === 'nested write' ? await f.write(29) : await f.scene(29);
+    assert.equal(result[3], 0);
+    if (mode === 'nested write') {
+      assert.equal((await nested)[3], f.hap.HAPStatus.RESOURCE_BUSY);
+      assert.deepEqual(f.callbacks, [3, 3]); assert.equal(f.volume.value, 22);
+    } else {
+      assert.notEqual(result[2], 0);
+      if (mode === 'pause') {
+        assert.equal((await nested)[4], 0); assert.equal(f.volume.value, 22);
+      } else if (mode === 'newer') {
+        assert.equal(f.volume.value, 40);
+      } else {
+        await f.unavailable();
+      }
+    }
+    assert.deepEqual(f.sent(), []);
+  });
+}
+
+test('E competing native writes within one connection invalidate associated Play', async t => {
+  const f = await nativeFixture(t), connection = {};
+  const a = f.dispatch([[2, 0], [3, 22]], connection);
+  const b = f.dispatch([[3, 40]], connection);
+  await flush(); assert.deepEqual(f.sent(), []);
+  assert.notEqual((await b)[3], 0); const result = await a;
+  assert.notEqual(result[2], 0); assert.notEqual(result[3], 0); assert.deepEqual(f.callbacks.sort(), [2, 3, 3]);
+});
+
+test('E two native accessories keep separate feedback and release transport after broker success', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  f.ready(other);
+  const { hap, accessories, refresh } = await nativeHost(t, f);
+  assert.equal(accessories.length, 2);
+  const { productionAccessoryUuid } = await import('../dist/productionAccessories.js');
+  const [a, b] = [main, other].map(route => accessories.find(box =>
+    box.UUID === productionAccessoryUuid({ hap }, route.accountUuid, route.macAddress))
+    .getService(hap.Service.SmartSpeaker).getCharacteristic(hap.Characteristic.Volume));
+  const first = a.handleSetRequest(29, {}); await flush();
+  await assert.rejects(b.handleSetRequest(40, {}), err => err === hap.HAPStatus.RESOURCE_BUSY);
+  await f.accept(); const second = b.handleSetRequest(40, {}); await f.accept();
+  f.read(highPair, {}, other); await second; f.read(); await first; await refresh();
+  assert.equal(a.value, 22); assert.equal(b.value, 40); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+});
+
+test('E direct native read after a session change cannot confer stale suppression', async t => {
+  const f = await nativeFixture(t);
+  f.read(); await flush(); f.advance(240000); await flush();
+  assert.equal(await f.volume.handleGetRequest({}), 22);
+  f.ready(main, { retain: true }); await flush();
+  const p = f.write(22); await flush();
+  assert.deepEqual(f.sent(), [setLow]); await f.accept(); f.read();
+  assert.equal((await p)[3], 0);
+});
+
+test('E grace cannot bridge sibling-triggered backend replacement', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  const { accessories, hap, refresh } = await nativeHost(t, f);
+  f.read(); await refresh();
+  const ch = accessories.map(a => a.getService(hap.Service.SmartSpeaker).getCharacteristic(hap.Characteristic.Volume))
+    .find(characteristic => characteristic.value === 22);
+  assert.ok(ch);
+  f.advance(240000); await flush(); assert.equal(await ch.handleGetRequest({}), 22);
+  f.boxes.pop(); await f.c.discover(); await refresh();
+  await assert.rejects(ch.handleGetRequest({}), e => e === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  f.ready(); f.read(highPair); await refresh(); assert.equal(ch.value, 40);
+});
+
+test('E an interrupted scene can recover from a fresh report without automatic Play', async t => {
+  const f = await nativeFixture(t);
+  f.advance(239999);
+  const result = f.scene(); await f.accept();
+  f.advance(1); await flush();
+  const response = await result;
+  assert.notEqual(response[3], 0); assert.notEqual(response[2], 0);
+  f.ready(); f.read(); f.media(true); await flush();
+  assert.equal(f.volume.value, 22); assert.deepEqual(f.callbacks.sort(), [2, 3]);
+  assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('E HAP already playing avoids a redundant Play but preserves native Volume confirmation', async t => {
+  const f = await nativeFixture(t);
+  f.media(false);
+  const result = f.scene(); await f.accept(); f.read();
+  assert.deepEqual(await result, { 2: 0, 3: 0 }); assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('E real HAP priority Pause after native Volume cannot use pre-Play paused evidence', async t => {
+  const f = await nativeFixture(t);
+  const result = f.scene(); await f.accept(); f.read(); await f.accept();
+  assert.deepEqual(f.sent(), [setLow, startPlay]);
+  const pause = f.dispatch([[4, false]], {});
+  await flush(); assert.deepEqual(f.sent(), [setLow, startPlay, pauseNow]);
+  const response = await result;
+  assert.equal(response[3], 0); assert.notEqual(response[2], 0);
+  await f.accept(); f.media(true);
+  assert.deepEqual(await pause, { 4: 0 }); assert.deepEqual(f.callbacks, [3, 2, 4]);
+});
+
+test('E callback-time disposal cannot leave the requested value available', async t => {
+  const f = await nativeFixture(t);
+  f.send('metrics/battery', { percent: 10, status: 'charging' }); f.read(); await flush();
+  f.volume.once('change', () => f.manager.stop());
+  assert.equal((await f.write(29))[3], 0);
+  await f.unavailable(); assert.deepEqual(f.callbacks, [3]);
+  assert.deepEqual(f.sent(), []);
 });

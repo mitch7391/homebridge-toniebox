@@ -1,9 +1,9 @@
 import type { API, Characteristic, PlatformAccessory } from 'homebridge';
-import type { AccountCoordinator, PlaybackTarget, ProductionInventory } from './toniebox/accountCoordinatorTypes.js';
+import type { AccountCoordinator, PlaybackRequestResult, PlaybackTarget, ProductionInventory } from './toniebox/accountCoordinatorTypes.js';
 import { PLUGIN_NAME } from './settings.js';
 
 export type ProductionReader = Pick<AccountCoordinator, 'getProductionInventory' | 'getDevice'>
-  & Partial<Pick<AccountCoordinator, 'requestPlayback' | 'requestSpeakerVolume'>>;
+  & Partial<Pick<AccountCoordinator, 'requestPlayback' | 'requestSpeakerVolume' | 'getSpeakerVolumePresentation'>>;
 export interface PlaybackPresentationOptions { readonly enablePlaybackCommands?: boolean }
 interface PendingWrite {
   readonly play: boolean;
@@ -43,6 +43,14 @@ interface PresentationSlot<T> {
   reading?: boolean;
 }
 
+interface NativeVolume extends PresentationSlot<number> {
+  readonly characteristic: Characteristic;
+  recovery: boolean;
+  owner?: number;
+  order?: number;
+  pending?: { cancel?: () => void };
+}
+
 interface ControlObservation {
   readonly target: PlaybackTarget;
   readonly observation: NonNullable<ReturnType<ProductionReader['getDevice']>>;
@@ -63,6 +71,7 @@ interface Entry {
   target?: Characteristic;
   playbackSwitch?: Characteristic;
   battery?: BatterySlot[];
+  volume?: NativeVolume;
   readonly switchPresentation: PresentationSlot<boolean>;
   readonly targetPresentation: PresentationSlot<number>;
   controlGeneration: number;
@@ -275,23 +284,27 @@ export class ProductionAccessories implements ProductionPresentation {
         signal: pending.controller.signal, accessory: entry.accessory, connection,
       });
       void Promise.resolve(result).then(outcome => {
-        let status: number | null = H.SERVICE_COMMUNICATION_FAILURE;
-        if (outcome?.ok === true && ['confirmed', 'already-satisfied'].includes(outcome.outcome)) {
-          status = null;
-        } else if (outcome?.ok === false && outcome.delivery === 'not-dispatched') {
-          if (outcome.reason === 'busy' || outcome.reason === 'capacity') {
-            status = H.RESOURCE_BUSY;
-          } else if (outcome.reason === 'insufficient-state') {
-            status = H.NOT_ALLOWED_IN_CURRENT_STATE;
-          } else if (outcome.reason === 'invalid-input') {
-            status = H.INVALID_VALUE_IN_REQUEST;
-          }
-        }
-        this.#finishWrite(entry, pending, status);
+        this.#finishWrite(entry, pending, this.#writeStatus(outcome));
       }).catch(() => this.#finishWrite(entry, pending, H.SERVICE_COMMUNICATION_FAILURE));
     } catch {
       this.#finishWrite(entry, pending, H.SERVICE_COMMUNICATION_FAILURE);
     }
+  }
+  #writeStatus(outcome: PlaybackRequestResult): number | null {
+    const { HAPStatus: H } = this.#api.hap;
+    let status: number | null = H.SERVICE_COMMUNICATION_FAILURE;
+    if (outcome?.ok === true && ['confirmed', 'already-satisfied'].includes(outcome.outcome)) {
+      status = null;
+    } else if (outcome?.ok === false && outcome.delivery === 'not-dispatched') {
+      if (outcome.reason === 'busy' || outcome.reason === 'capacity') {
+        status = H.RESOURCE_BUSY;
+      } else if (outcome.reason === 'insufficient-state') {
+        status = H.NOT_ALLOWED_IN_CURRENT_STATE;
+      } else if (outcome.reason === 'invalid-input') {
+        status = H.INVALID_VALUE_IN_REQUEST;
+      }
+    }
+    return status;
   }
   #sameTarget(a: PlaybackTarget, b: PlaybackTarget): boolean {
     return a.accountUuid === b.accountUuid
@@ -410,7 +423,7 @@ export class ProductionAccessories implements ProductionPresentation {
     slot: PresentationSlot<T>,
     snapshot: ControlObservation,
     memory: PresentationMemory<T>,
-    phase: 'wake' | 'transport',
+    phase: 'stable' | 'wake' | 'transport',
     duration: number,
   ): T {
     const now = (this.#timing.now ?? (() => performance.now()))();
@@ -791,6 +804,136 @@ export class ProductionAccessories implements ProductionPresentation {
       }
     }
   }
+  #volumeValue(entry: Entry, volume: NativeVolume): number {
+    return this.#readControl(entry, volume, snapshot => {
+      const { observation, target } = snapshot;
+      const access = this.#reader?.getSpeakerVolumePresentation?.(target.routeId);
+      const { ownerGeneration, speaker, percentage } = observation.volume;
+      // A normal-speaker reading needs a safe output context, but no exact pair or permitted target level.
+      if (access?.current && speaker && percentage !== undefined && Number.isFinite(percentage) && percentage >= 0 && percentage <= 100) {
+        volume.owner = ownerGeneration;
+        volume.order = observation.state.volume.percentage;
+        // A silent token expiry during renewal backoff need not emit a status transition.
+        // Reuse the presentation timer to re-read authority at expiry, without polling the device.
+        this.#rememberControl(entry, volume, snapshot, Math.round(percentage), 'stable');
+        return this.#holdControl(entry, volume, snapshot, volume.memory!, 'stable', access.validForMs);
+      }
+      const hold = access?.hold, previous = volume.memory;
+      if (hold && previous && previous.session === hold.session && volume.order === hold.order && volume.owner === ownerGeneration) {
+        if (previous.phase === 'stable') {
+          this.#clearControl(volume);
+          volume.memory = { target, session: hold.session, value: previous.value, phase: 'transport' };
+        }
+        return this.#holdControl(entry, volume, snapshot, volume.memory!, 'transport', Math.min(CONTROL_TRANSPORT_GRACE_MS, hold.remainingMs));
+      }
+      throw this.#unavailable();
+    });
+  }
+
+  #syncVolume(entry: Entry): void {
+    const volume = entry.volume;
+    if (!volume) {
+      return;
+    }
+    try {
+      const value = this.#volumeValue(entry, volume);
+      const ch = volume.characteristic;
+      if (volume.recovery || ch.statusCode !== 0) {
+        volume.recovery = false;
+        ch.sendEventNotification(value);
+      } else if (ch.value !== value) {
+        ch.updateValue(value);
+      }
+    } catch {
+      this.#faultVolume(volume);
+    }
+  }
+
+  #faultVolume(volume: NativeVolume): void {
+    this.#clearControl(volume);
+    volume.recovery = true;
+    try {
+      volume.characteristic.updateValue(this.#unavailable());
+    } catch { /* A host failure cannot affect the other controls. */ }
+  }
+
+  #registerVolume(entry: Entry): void {
+    if (entry.volume || !this.#commands || !this.#reader?.requestSpeakerVolume || entry.failed) {
+      return;
+    }
+    const route = this.#route(entry);
+    if (!route || !this.#reader.getSpeakerVolumePresentation?.(route.routeId)) {
+      return;
+    }
+    const { Characteristic: C, Service: S, HAPStatus: H } = this.#api.hap;
+    const characteristic = entry.accessory!.getService(S.SmartSpeaker)!.getCharacteristic(C.Volume);
+    const volume: NativeVolume = { characteristic, recovery: true };
+    entry.volume = volume;
+    this.#faultVolume(volume);
+    characteristic.on('get', callback => {
+      let value: number;
+      try {
+        value = this.#volumeValue(entry, volume);
+      } catch {
+        volume.recovery = true;
+        callback(H.SERVICE_COMMUNICATION_FAILURE); return;
+      }
+      callback(null, value);
+    });
+    characteristic.on('set', (value, callback, _context, connection) => {
+      const busy = !!volume.pending;
+      const controller = new AbortController();
+      let settled = false;
+      const pending: { cancel?: () => void } = {};
+      const finish = (status: number | null): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        controller.abort();
+        try {
+          callback(status);
+        } catch { /* Never call a throwing host twice. */ } finally {
+          // HAP synchronously caches the request inside callback. Re-read after all nested changes.
+          this.#syncVolume(entry);
+          if (volume.pending === pending) {
+            volume.pending = undefined;
+          }
+        }
+      };
+      const cancel = (): void => finish(H.SERVICE_COMMUNICATION_FAILURE);
+      if (!busy) {
+        pending.cancel = cancel; volume.pending = pending;
+      } else {
+        // Still register competing intent with D.2. An aborted signal cannot acquire a publication.
+        controller.abort();
+      }
+      try {
+        const reader = this.#reader;
+        const target = this.#commandTarget(entry);
+        if (!target || !reader?.requestSpeakerVolume || settled) {
+          cancel(); return;
+        }
+        // Forward even invalid percentages before rejection so a visible invalid intent withholds Play.
+        const result = reader.requestSpeakerVolume(target, typeof value === 'number' ? value : NaN, {
+          signal: controller.signal, accessory: entry.accessory, connection,
+        });
+        void result.then(outcome => {
+          if (settled) {
+            return;
+          }
+          const current = this.#commandTarget(entry);
+          if (!current || !this.#sameTarget(target, current)) {
+            cancel(); return;
+          }
+          finish(busy ? H.RESOURCE_BUSY : this.#writeStatus(outcome));
+        }).catch(cancel);
+      } catch {
+        cancel();
+      }
+    });
+  }
+
   #build(entry: Entry): void {
     const { Service: S, Characteristic: C, Categories, HAPStatus } = this.#api.hap;
     // Generic wrapper name keeps Homebridge's publication logs free of the private device name.
@@ -886,6 +1029,7 @@ export class ProductionAccessories implements ProductionPresentation {
       });
     }
     const name = speaker.getCharacteristic(C.ConfiguredName);
+    this.#registerVolume(entry);
     const initialRoute = this.#route(entry);
     name.updateValue(initialRoute?.displayName ?? this.#unavailable());
     name.on('get', callback => {
@@ -963,12 +1107,24 @@ export class ProductionAccessories implements ProductionPresentation {
         }
       }
       this.#syncBattery(entry);
+      try {
+        this.#registerVolume(entry);
+        this.#syncVolume(entry);
+      } catch {
+        if (entry.volume) {
+          this.#faultVolume(entry.volume);
+        }
+      }
     } catch { /* Fault one accessory, never the backend or unrelated accessories. */
       this.#fault(entry);
     }
   }
   #fault(entry: Entry): void {
     this.#cancelWrite(entry);
+    if (entry.volume) {
+      entry.volume.pending?.cancel?.();
+      this.#faultVolume(entry.volume);
+    }
     entry.controlGeneration++;
     const faulting = entry.controlFaulting;
     entry.controlFaulting = true;
