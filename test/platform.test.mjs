@@ -132,3 +132,18 @@ test('restored accessories are neither changed, deleted nor logged', async (t) =
   assert.equal(JSON.stringify(accessory), before);
   assert.doesNotMatch(JSON.stringify(entries), /SYNTHETIC/);
 });
+
+test('F2 schema settings and migration warnings match startup contract', () => {
+  const { schema } = JSON.parse(readFileSync(new URL('../config.schema.json', import.meta.url), 'utf8'));
+  for (const [key, fallback] of [['playbackSwitch', 'grouped'], ['volumeSlider', 'disabled']]) {
+    const field = schema.properties[key];
+    assert.equal(field.default, fallback); assert.equal(field.type, 'string');
+    assert.deepEqual(field.enum, ['disabled', 'grouped', 'separate']);
+    assert.equal(schema.required.includes(key), false);
+    for (const word of ['pair', 'restart', 'room', 'scene', 'automation']) {
+      assert.ok(field.description.toLowerCase().includes(word));
+    }
+  }
+  assert.match(schema.properties.volumeSlider.description, /Lighting commands.*brightness.*volume.*On\/Off.*power.*playback/);
+  assert.equal(schema.properties.enablePlaybackCommands, undefined);
+});

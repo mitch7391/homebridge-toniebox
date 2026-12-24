@@ -107,7 +107,7 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
     };
     f.manager = new ProductionAccessories(api, f.reader, message => {
       f.logs.push(message); return options.log?.();
-    }, f.timing, { enablePlaybackCommands: options.enablePlaybackCommands });
+    }, f.timing, { enablePlaybackCommands: options.enablePlaybackCommands, layout: options.layout });
     managers.push(f.manager);
     f.refresh = async () => {
       f.manager.refresh(); await drain();
@@ -116,10 +116,91 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
     f.current = (i = 0) => f.accessory(i).getService(S.SmartSpeaker).getCharacteristic(C.CurrentMediaState);
     return f;
   };
+  const unavailable = characteristic => assert.rejects(characteristic.handleGetRequest(), e => e === H.SERVICE_COMMUNICATION_FAILURE);
+  const separate = { playbackSwitch: 'separate', volumeSlider: 'separate' };
+  const expanded = options => {
+    const f = setup({ enablePlaybackCommands: true, layout: separate, ...options });
+    f.reader.requestSpeakerVolume = deny;
+    f.reader.getSpeakerVolumePresentation = () => ({ current: true, validForMs: 5000 });
+    f.observation.volume = { online: true, speaker: false };
+    f.observation.state.topics = { 'online-state': { session: 1, value: { onlineState: 'connected' } } };
+    return f;
+  };
+  await t.test('F2 lifetime capacity counts actual roles with no arbitrary subset', async () => {
+    const f = expanded();
+    const devices = Array.from({ length: 34 }, (_, i) => device('R' + i, 'MAC' + i));
+    f.inventory = inventory(devices); await f.refresh();
+    assert.equal(f.published.length, 0); assert.equal(f.logs.length, 1);
+    f.inventory = inventory(devices.slice(0, 33)); await f.refresh();
+    assert.equal(f.published.length, 99);
+    f.inventory = inventory(devices.slice(-1)); await f.refresh();
+    assert.equal(f.published.length, 99); assert.equal(f.logs.length, 1);
+  });
+  await t.test('F2 stable roles survive rename and route change and exclude obsolete accounts', async () => {
+    const f = expanded(), restart = expanded();
+    await f.refresh(); await restart.refresh();
+    const ids = host => host.published.map(p => p.accessories[0].UUID);
+    assert.deepEqual(ids(f), ids(restart));
+    for (const [i, key] of ['external-smartspeaker', 'external-playback-switch', 'external-volume-slider'].entries()) {
+      assert.equal(f.accessory(i).UUID, hap.uuid.generate(JSON.stringify(['homebridge-toniebox', key, 1, account, mac])));
+    }
+    const next = device('NEXT', mac.toLowerCase(), 'OTHER');
+    f.inventory = inventory([next]); f.observation.state.identity.id = 'NEXT'; await f.refresh();
+    assert.deepEqual(ids(f), ids(restart));
+    const on = f.accessory(2).getService(S.Lightbulb).getCharacteristic(C.On);
+    assert.equal(await on.handleGetRequest({}), true);
+    f.inventory = inventory([next], 'OTHER_ACCOUNT'); await f.refresh();
+    assert.equal(new Set(ids(f)).size, 6); await unavailable(on);
+    f.inventory = inventory([next]); await f.refresh();
+    assert.equal(await on.handleGetRequest({}), true);
+    assert.equal(f.published.length, 6);
+    f.manager.stop(); await unavailable(on);
+    const changed = expanded({ layout: { playbackSwitch: 'grouped', volumeSlider: 'disabled' } });
+    await changed.refresh(); assert.deepEqual(ids(changed), ids(f).slice(0, 1));
+  });
+  for (const role of [1, 2]) {
+    await t.test('F2 separate publication rejection isolates role ' + role, async () => {
+      const f = expanded({ publish(host) {
+        if (host.published.length === role + 1) {
+          return Promise.reject(Error('PRIVATE'));
+        }
+      } });
+      await f.refresh(); await f.refresh();
+      assert.equal(f.published.length, 3); assert.equal(f.logs.length, 1);
+      assert.doesNotMatch(f.logs.join(' '), /PRIVATE/);
+      await unavailable(f.accessory(role).getService(role === 1 ? S.Switch : S.Lightbulb).getCharacteristic(C.On));
+      assert.equal(await f.current().handleGetRequest(), C.CurrentMediaState.PLAY);
+      assert.equal(await f.accessory(3 - role).getService(role === 1 ? S.Lightbulb : S.Switch).getCharacteristic(C.On).handleGetRequest({}), true);
+    });
+  }
+  await t.test('F2 reentrant refresh between role dispatches reserves each identity once', async () => {
+    const f = expanded({ publish(host) {
+      host.manager.refresh();
+    } });
+    await f.refresh(); await f.refresh();
+    assert.equal(f.published.length, 3);
+    assert.equal(new Set(f.published.map(p => p.accessories[0].UUID)).size, 3);
+  });
+  await t.test('F2 actual platform forwards startup layout to trusted presentation', async () => {
+    const f = expanded(); f.manager.stop();
+    const api = Object.assign(new EventEmitter(), { hap, platformAccessory: PlatformAccessory, publishExternalAccessories: f.api.publishExternalAccessories });
+    const config = { username: 'SYNTHETIC', password: 'SECRET', playbackSwitch: 'separate', volumeSlider: 'disabled' };
+    new TonieboxPlatform({ info() {}, warn() {} }, config, api, {
+      enablePlaybackCommands: true, coordinatorFactory: (_, change) => ({
+        ...f.reader, getSpeakerVolumePresentation: () => undefined,
+        setCredentials: () => ({ ok: true }), start() {
+          change({ reasons: ['inventory'] }); return { ok: true };
+        }, stop() {},
+        discover: async () => ({ ok: true, recovery: { coverage: 'complete', disposition: 'none' } }),
+      }),
+    });
+    api.emit('didFinishLaunching'); await drain();
+    assert.equal(f.published.length, 2); assert.ok(f.accessory(1).getService(S.Switch));
+    api.emit('shutdown');
+  });
   const unknown = async characteristic => {
     assert.equal(await characteristic.handleGetRequest(), 3); assert.equal(characteristic.statusCode, H.SUCCESS);
   };
-  const unavailable = characteristic => assert.rejects(characteristic.handleGetRequest(), e => e === H.SERVICE_COMMUNICATION_FAILURE);
 
   const batteryObservation = (value, overrides = {}) => ({
     ...observation(), state: { identity: observation().state.identity, batteryChargingSession: 1,

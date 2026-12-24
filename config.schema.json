@@ -22,6 +22,20 @@
         "type": "string",
         "format": "password",
         "description": "Masked in the UI; stored in Homebridge config.json without encryption."
+      },
+      "playbackSwitch": {
+        "title": "Playback Switch",
+        "type": "string",
+        "enum": ["disabled", "grouped", "separate"],
+        "default": "grouped",
+        "description": "Choose disabled to hide this control, grouped to show it on the Toniebox or separate to pair a new accessory. Requires command permission. Restart Homebridge after changes. Moving controls may require room reassignment and updates to scenes and automations."
+      },
+      "volumeSlider": {
+        "title": "Volume Slider (Lightbulb)",
+        "type": "string",
+        "enum": ["disabled", "grouped", "separate"],
+        "default": "disabled",
+        "description": "HomeKit treats this slider as a light. Lighting commands, scenes and automations that change brightness may change speaker volume. On/Off shows availability and does not control Toniebox power or playback. Choose disabled to hide this control, grouped to show it on the Toniebox or separate to pair a new accessory. Requires command permission. Restart Homebridge after changes. Moving controls may require room reassignment and updates to scenes and automations."
       }
     }
   }

@@ -1,4 +1,4 @@
-import type { ProductionPresentation, ProductionReader } from './productionAccessories.js';
+import type { ControlLayout, ProductionPresentation, ProductionReader } from './productionAccessories.js';
 import { COMMISSIONING_BUILD } from './toniebox/commissioning.js';
 import { performance } from 'node:perf_hooks';
 import { createAccountCoordinator } from './toniebox/accountCoordinator.js';
@@ -10,7 +10,7 @@ export interface PlatformRuntimeOptions {
   readonly enablePlaybackCommands?: boolean;
   readonly coordinatorFactory?: (onStatus: (status: CoordinatorStatus) => void,
     onProductionChange: (notice: ProductionChange) => void, enablePlaybackCommands: boolean) => AccountCoordinator;
-  readonly presentationFactory?: (reader: ProductionReader, enablePlaybackCommands: boolean) => ProductionPresentation;
+  readonly presentationFactory?: (reader: ProductionReader, enablePlaybackCommands: boolean, layout: ControlLayout) => ProductionPresentation;
   readonly now?: () => number;
   readonly schedule?: (callback: () => void, delayMs: number) => () => void;
   readonly jitter?: () => number;
@@ -21,6 +21,8 @@ export interface RuntimeLogger {
   warn(message: string): void;
 }
 const messages = {
+  playbackSwitch: 'Invalid playbackSwitch setting. Playback Switch disabled.',
+  volumeSlider: 'Invalid volumeSlider setting. Volume Slider disabled.',
   starting: 'Toniebox backend starting.',
   presentation: 'Toniebox accessory presentation requires attention; backend operation continues.',
   missing: 'Toniebox credentials are not configured; backend inactive.',
@@ -58,6 +60,8 @@ interface Alarm { cancel?: () => void }
 
 /** Homebridge lifetime adapter only: all account, routing and MQTT algorithms remain in the coordinator. */
 export class PlatformRuntime {
+  readonly #layout: ControlLayout;
+  readonly #invalidControls: (keyof ControlLayout)[] = [];
   readonly #log: RuntimeLogger;
   readonly #options: PlatformRuntimeOptions;
   #credentials?: AuthCredentials;
@@ -78,6 +82,22 @@ export class PlatformRuntime {
 
   constructor(config: unknown, log: RuntimeLogger, options: PlatformRuntimeOptions = {}) {
     this.#log = log; this.#options = { ...options };
+    const mode = (key: keyof ControlLayout, fallback: ControlLayout[typeof key]) => {
+      try {
+        if (!config || typeof config !== 'object' || !Object.hasOwn(config, key)) {
+          return fallback;
+        }
+        const value: unknown = Reflect.get(config, key);
+        if (value === 'disabled' || value === 'grouped' || value === 'separate') {
+          return value;
+        }
+      } catch { /* Never log user input or getter errors. */ }
+      this.#invalidControls.push(key);
+      return 'disabled' as const;
+    };
+    this.#layout = Object.freeze({
+      playbackSwitch: mode('playbackSwitch', 'grouped'), volumeSlider: mode('volumeSlider', 'disabled'),
+    });
     try {
       if (!config || typeof config !== 'object' || Array.isArray(config)) {
         return;
@@ -180,6 +200,9 @@ export class PlatformRuntime {
       return;
     }
     this.#launched = true;
+    for (const key of this.#invalidControls) {
+      this.#notice(key);
+    }
     if (!this.#credentials) {
       this.#notice(this.#configuration === 'missing' ? 'missing' : 'invalid'); return;
     }
@@ -210,7 +233,7 @@ export class PlatformRuntime {
       this.#coordinator = coordinator;
       if (this.#options.presentationFactory) {
         try {
-          const presentation = this.#options.presentationFactory(coordinator, this.#options.enablePlaybackCommands === true);
+          const presentation = this.#options.presentationFactory(coordinator, this.#options.enablePlaybackCommands === true, this.#layout);
           if (this.#stopped) {
             quietly(() => {
               void Promise.resolve(presentation.stop()).catch(() => undefined);
