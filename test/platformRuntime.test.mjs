@@ -520,3 +520,48 @@ test('runtime forwards coalesced battery authority changes from the real coordin
   assert.equal(snapshots.at(-1).state.batteryChargingSession, 1);
   f.runtime.stop(); assert.equal(jobs.size, 0);
 });
+
+for (const bad of [true, 1, false, 'GROUPED', ' grouped', null, undefined, {}, [], 'PRIVATE']) {
+  test('F2 invalid mode is isolated ' + JSON.stringify(bad), async () => {
+    const config = { ...credentials, playbackSwitch: bad, volumeSlider: 'separate', enablePlaybackCommands: true };
+    const calls = [];
+    const f = fixture({ config, dependencies: { presentationFactory: (_, enabled, layout) => {
+      calls.push({ enabled, layout }); return { stop() {} };
+    } } });
+    config.volumeSlider = 'grouped';
+    f.runtime.launch(); f.runtime.launch(); await drain();
+    assert.deepEqual(f.credentials, credentials);
+    assert.deepEqual(calls, [{ enabled: false, layout: { playbackSwitch: 'disabled', volumeSlider: 'separate' } }]);
+    assert.equal(f.levels.filter(([level]) => level === 'warn').length, 1);
+    assert.doesNotMatch(f.logs.join(' '), /PRIVATE|SYNTHETIC/);
+  });
+}
+
+test('F2 throwing layout getters cannot suppress credentials or leak errors', async () => {
+  for (const key of ['playbackSwitch', 'volumeSlider']) {
+    let reads = 0, seen;
+    const config = { ...credentials, playbackSwitch: 'separate', volumeSlider: 'grouped' };
+    const expected = { ...config, [key]: 'disabled' };
+    Object.defineProperty(config, key, { get() {
+      reads++; throw Error('PRIVATE');
+    } });
+    const f = fixture({ config, dependencies: { enablePlaybackCommands: true, presentationFactory: (_, enabled, layout) => {
+      seen = { enabled, layout }; return { stop() {} };
+    } } });
+    f.runtime.launch(); await drain();
+    assert.equal(reads, 1); assert.deepEqual(f.credentials, credentials);
+    assert.equal(seen.enabled, true); assert.equal(Object.isFrozen(seen.layout), true);
+    assert.deepEqual({ ...credentials, ...seen.layout }, expected);
+    assert.doesNotMatch(f.logs.join(' '), /PRIVATE/);
+    assert.equal(f.logs.filter(s => s.includes(key)).length, 1);
+  }
+});
+
+test('F2 missing settings preserve E defaults', async () => {
+  let layout;
+  const f = fixture({ dependencies: { presentationFactory: (_, enabled, modes) => {
+    layout = modes; return { stop() {} };
+  } } });
+  f.runtime.launch(); await drain();
+  assert.deepEqual(layout, { playbackSwitch: 'grouped', volumeSlider: 'disabled' });
+});

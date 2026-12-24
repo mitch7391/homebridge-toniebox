@@ -2698,7 +2698,7 @@ async function combinedFixture(t, options = {}) {
 }
 const setLow = { level: 4 }, startPlay = { action: 'start' }, pauseNow = { action: 'pause' };
 
-async function nativeHost(t, f, enabled = true) {
+async function nativeHost(t, f, enabled = true, layout) {
   const { ProductionAccessories } = await import('../dist/productionAccessories.js');
   const { PlatformAccessory } = await import('../node_modules/homebridge/dist/platformAccessory.js');
   const hap = require('@homebridge/hap-nodejs');
@@ -2706,7 +2706,7 @@ async function nativeHost(t, f, enabled = true) {
   const api = { hap, platformAccessory: PlatformAccessory, publishExternalAccessories(_plugin, list) {
     accessories.push(...list);
   } };
-  const manager = new ProductionAccessories(api, f.c, assert.fail, f.presentationTiming, { enablePlaybackCommands: enabled });
+  const manager = new ProductionAccessories(api, f.c, assert.fail, f.presentationTiming, { enablePlaybackCommands: enabled, layout });
   f.presentations.push(manager);
   f.observePresentation?.(() => manager.refresh());
   const refresh = async () => {
@@ -2716,8 +2716,9 @@ async function nativeHost(t, f, enabled = true) {
   return { hap, manager, accessories, refresh };
 }
 
-async function dispatchFixture(t, f) {
-  const host = await nativeHost(t, f);
+const groupedLayout = { playbackSwitch: 'grouped', volumeSlider: 'grouped' };
+async function dispatchFixture(t, f, layout) {
+  const host = await nativeHost(t, f, true, layout);
   const { hap, accessories: [accessory] } = host;
   const { Service: S, Characteristic: C } = hap;
   const server = accessory._associatedHAPAccessory;
@@ -2725,15 +2726,17 @@ async function dispatchFixture(t, f) {
   const speakerService = accessory.getService(S.SmartSpeaker);
   assert.equal(speakerService.testCharacteristic(C.Volume), true);
   const target = speakerService.getCharacteristic(C.TargetMediaState);
-  const control = accessory.getService(S.Switch).getCharacteristic(C.On);
+  const playbackBox = host.accessories.find(a => a.getService(S.Switch));
+  const control = playbackBox.getService(S.Switch).getCharacteristic(C.On);
   const volume = speakerService.getCharacteristic(C.Volume);
   const calls = [], callbacks = [], cache = [];
-  // Keep the pre-existing test-only competing intent. Native Volume now uses the real production setter.
-  const alternative = accessory.addService(S.Lightbulb, 'Test', 'fixture').getCharacteristic(C.Brightness);
-  alternative.on('set', (value, callback, _context, connection) => {
-    void f.request(value, { accessory, connection }).then(outcome => callback(outcome.ok ? null : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE));
-  });
-  for (const [i, ch] of [target, volume, control, alternative].entries()) {
+  const lightBox = host.accessories.find(a => a.getService(S.Lightbulb));
+  const light = lightBox?.getServiceById(S.Lightbulb, 'volume-slider');
+  const brightness = light?.getCharacteristic(C.Brightness), on = light?.getCharacteristic(C.On);
+  for (const [i, ch] of [target, volume, control, brightness, on].entries()) {
+    if (!ch) {
+      continue;
+    }
     ch.iid = i + 2;
     const [handler] = ch.listeners('set');
     assert.equal(typeof handler, 'function');
@@ -2752,10 +2755,15 @@ async function dispatchFixture(t, f) {
     });
   }
   const dispatch = (rows, connection) => new Promise(resolve => {
-    server.handleSetCharacteristics(connection, { characteristics: rows.map(([iid, value]) => ({ aid: 1, iid, value })) },
+    // A real PUT is scoped to one HAP server, even when two test requests share a connection object.
+    const hosts = new Set(rows.map(([iid]) => iid === 4 ? playbackBox : iid >= 5 ? lightBox : accessory));
+    assert.equal(hosts.size, 1);
+    const [box] = hosts, hapServer = box._associatedHAPAccessory;
+    hapServer.aid = 1;
+    hapServer.handleSetCharacteristics(connection, { characteristics: rows.map(([iid, value]) => ({ aid: 1, iid, value })) },
       (error, response) => resolve(error ?? Object.fromEntries(response.characteristics.map(c => [c.iid, c.status]))));
   });
-  return { ...host, accessory, speakerService, dispatch, calls, callbacks, volume, cache, target, control };
+  return { ...host, accessory, speakerService, dispatch, calls, callbacks, volume, cache, target, control, brightness, on };
 }
 for (const order of ['Volume first', 'Play first', 'Switch first']) {
   test('D2 actual HAP ordered ' + order, async t => {
@@ -2792,7 +2800,7 @@ test('D2 actual HAP prevalidation hides an invalid write and duplicate IID rejec
   assert.deepEqual(await pending, { 2: 0, 3: -70410 }); assert.deepEqual(h.callbacks, [2]);
 });
 test('D2 actual HAP competing Volume handlers poison collection', async t => {
-  const f = await combinedFixture(t), h = await dispatchFixture(t, f);
+  const f = await combinedFixture(t), h = await dispatchFixture(t, f, groupedLayout);
   const result = await h.dispatch([[3, 22], [5, 40], [2, 0]], {});
   assert.ok(Object.values(result).every(v => v !== 0));
   assert.deepEqual(h.callbacks.sort(), [2, 3, 5]); assert.deepEqual(f.sent(), []);
@@ -3240,7 +3248,7 @@ async function nativeFixture(t, options = {}) {
   f.observePresentation = refresh => {
     observer = refresh;
   };
-  const h = await dispatchFixture(t, f);
+  const h = await dispatchFixture(t, f, options.layout);
   const write = value => h.dispatch([[3, value]], {});
   const scene = (value = 25, first = false) => h.dispatch(first ? [[3, value], [2, 0]] : [[2, 0], [3, value]], {});
   const unavailable = async () => {
@@ -3638,4 +3646,444 @@ test('E callback-time disposal cannot leave the requested value available', asyn
   assert.equal((await f.write(29))[3], 0);
   await f.unavailable(); assert.deepEqual(f.callbacks, [3]);
   assert.deepEqual(f.sent(), []);
+});
+
+// F2 uses real production handlers. No service is published on a network.
+const sliderFixture = (t, options = {}) => nativeFixture(t, { layout: groupedLayout, ...options });
+const bothSeparate = { playbackSwitch: 'separate', volumeSlider: 'separate' };
+const modesF = ['disabled', 'grouped', 'separate'];
+for (const enabled of [false, true]) {
+  for (const playbackSwitch of modesF) {
+    for (const volumeSlider of modesF) {
+      test('F2 layout ' + [enabled, playbackSwitch, volumeSlider].join(' '), async t => {
+        const f = await combinedFixture(t);
+        const { accessories, hap, refresh } = await nativeHost(t, f, enabled, { playbackSwitch, volumeSlider });
+        const { Service: S, Characteristic: C, Categories } = hap;
+        await refresh(); await refresh();
+        assert.equal(accessories.length, 1 + (enabled ? [playbackSwitch, volumeSlider].filter(m => m === 'separate').length : 0));
+        const [box] = accessories;
+        assert.equal(box.getService(S.SmartSpeaker).testCharacteristic(C.Volume), enabled);
+        for (const [mode, type, sub, category] of [
+          [playbackSwitch, S.Switch, 'playback', Categories.SWITCH], [volumeSlider, S.Lightbulb, 'volume-slider', Categories.LIGHTBULB],
+        ]) {
+          const hosts = accessories.filter(a => a.getService(type));
+          assert.equal(hosts.length, Number(enabled && mode !== 'disabled'), sub + ' permission');
+          if (hosts.length) {
+            const [host] = hosts, service = host.getServiceById(type, sub);
+            assert.equal(host === box, mode === 'grouped');
+            assert.equal(host.services.filter(s => s.UUID === type.UUID).length, 1);
+            assert.ok(service.linkedServices.includes(host.getServiceById(S.Battery, 'battery')));
+            if (mode === 'separate') {
+              assert.equal(service.isPrimaryService, true); assert.equal(host.category, category);
+            }
+            if (type === S.Lightbulb) {
+              const brightness = service.getCharacteristic(C.Brightness);
+              assert.equal(service.displayName, 'Volume');
+              assert.deepEqual([brightness.props.format, brightness.props.minValue, brightness.props.maxValue, brightness.props.minStep],
+                ['int', 0, 100, 1]);
+              assert.deepEqual([...brightness.props.perms].sort(), ['ev', 'pr', 'pw']);
+              assert.equal(service.testCharacteristic(C.Hue), false);
+              assert.equal(brightness.listenerCount('set'), 1);
+            }
+          }
+        }
+        for (const a of accessories) {
+          assert.equal(a.services.filter(s => s.UUID === S.Battery.UUID).length, 1);
+          assert.equal(a.getService(S.AccessoryInformation).getCharacteristic(C.SerialNumber).value, a.UUID);
+        }
+        assert.deepEqual(f.sent(), []);
+      });
+    }
+  }
+}
+
+test('F2 playback only cannot manufacture slider permission', async t => {
+  const f = await combinedFixture(t, { permissions: [] });
+  const { accessories, hap } = await nativeHost(t, f, true, groupedLayout);
+  assert.ok(accessories[0].getService(hap.Service.Switch));
+  assert.equal(accessories[0].getService(hap.Service.Lightbulb), undefined);
+  assert.equal(accessories[0].getService(hap.Service.SmartSpeaker).testCharacteristic(hap.Characteristic.Volume), false);
+});
+
+test('F2 three Battery recipients isolate a notification failure and recover', async t => {
+  const f = await sliderFixture(t, { layout: bothSeparate });
+  const { Characteristic: C, Service: S } = f.hap;
+  const batteries = f.accessories.map(a => a.getService(S.Battery));
+  const levels = batteries.map(b => b.getCharacteristic(C.BatteryLevel));
+  const original = levels[1].sendEventNotification;
+  levels[1].sendEventNotification = () => {
+    throw Error('synthetic host failure');
+  };
+  f.send('metrics/battery', { percent: 20, status: 'charging' }); await flush();
+  assert.deepEqual(levels.map(c => c.statusCode === 0), [true, false, true]);
+  levels[1].sendEventNotification = original;
+  await f.refresh();
+  for (const b of batteries) {
+    assert.equal(b.getCharacteristic(C.BatteryLevel).value, 20);
+    assert.equal(b.getCharacteristic(C.StatusLowBattery).value, C.StatusLowBattery.BATTERY_LEVEL_LOW);
+    assert.equal(b.getCharacteristic(C.ChargingState).value, C.ChargingState.CHARGING);
+  }
+  f.online('offline'); await flush();
+  for (const b of batteries) {
+    assert.notEqual(b.getCharacteristic(C.ChargingState).statusCode, 0);
+    assert.equal(await b.getCharacteristic(C.BatteryLevel).handleGetRequest(), 20);
+  }
+  f.online(); f.send('metrics/battery', { percent: 21, status: 'discharging' }); await flush();
+  for (const b of batteries) {
+    assert.equal(b.getCharacteristic(C.StatusLowBattery).value, C.StatusLowBattery.BATTERY_LEVEL_NORMAL);
+    assert.equal(b.getCharacteristic(C.ChargingState).value, C.ChargingState.NOT_CHARGING);
+  }
+});
+
+test('F2 shared projection and independent same-value recovery', async t => {
+  const f = await sliderFixture(t);
+  const values = [f.volume, f.brightness];
+  for (const payload of [{ hardwarePercentage: 0 }, { hardwarePercentage: 21.5 }, { level: 9, hardwarePercentage: 71 }]) {
+    f.read(payload); await flush();
+    for (const ch of values) {
+      assert.equal(ch.value, Math.round(payload.hardwarePercentage));
+      assert.equal(await ch.handleGetRequest({}), Math.round(payload.hardwarePercentage));
+    }
+  }
+  for (const failed of values) {
+    f.read({ level: 9 }); await flush();
+    assert.ok(values.every(c => c.statusCode !== 0));
+    const saved = failed.sendEventNotification;
+    failed.sendEventNotification = () => {
+      throw Error('host');
+    };
+    f.read({ level: 9, hardwarePercentage: 71 }); await flush();
+    assert.notEqual(failed.statusCode, 0);
+    assert.equal(values.find(c => c !== failed).statusCode, 0);
+    failed.sendEventNotification = saved;
+    const recovered = [];
+    failed.on('change', e => recovered.push(e.newValue));
+    await f.refresh(); await f.refresh(); assert.deepEqual(recovered, [71]);
+  }
+  assert.deepEqual(f.sent(), []);
+});
+
+for (const mode of ['headphones', 'unknown output', 'empty', 'playing', 'paused']) {
+  test('F2 availability ' + mode, async t => {
+    const f = await sliderFixture(t);
+    if (mode === 'headphones') {
+      f.output({ ...speaker, connected: [{}] });
+    } else if (mode === 'unknown output') {
+      f.output({ connected: [] });
+    } else if (mode === 'empty') {
+      f.send('playback/state', { tonie: null });
+    } else {
+      f.media(mode === 'paused');
+    }
+    await flush();
+    assert.equal(f.on.statusCode, 0, 'online remains available without speaker eligibility');
+    assert.equal(await f.on.handleGetRequest({}), true, 'online remains On');
+    assert.notEqual(f.brightness.statusCode, 0);
+    for (const value of [true, false]) {
+      assert.deepEqual(await f.dispatch([[6, value]], {}), { 6: 0 });
+      assert.equal(f.on.value, true);
+    }
+    if (mode === 'headphones' || mode === 'unknown output') {
+      f.read(); await flush(); assert.notEqual(f.brightness.statusCode, 0);
+      assert.notEqual((await f.dispatch([[5, 25]], {}))[5], 0);
+    }
+    assert.deepEqual(f.sent(), []);
+  });
+}
+
+test('F2 offline and unknown are distinct with truthful local On writes', async t => {
+  const f = await sliderFixture(t);
+  f.online('offline'); await flush();
+  for (const v of [false, true]) {
+    assert.equal((await f.dispatch([[6, v]], {}))[6], 0);
+    assert.equal(f.on.value, false);
+  }
+  f.online(); f.output(speaker, { retain: true }); f.read(); await flush();
+  assert.equal(f.on.value, true); assert.notEqual(f.brightness.statusCode, 0);
+  f.output(); f.read(); await flush(); assert.equal(f.brightness.value, 22);
+  f.wire().client.emit('close'); await flush();
+  assert.equal((await f.dispatch([[6, false]], {}))[6], f.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.notEqual(f.on.statusCode, 0); assert.deepEqual(f.sent(), []);
+});
+
+test('F2 expiry with headphones faults On without a Brightness timer', async t => {
+  const f = await sliderFixture(t);
+  f.output({ ...speaker, connected: [{}] }); await flush();
+  f.offlineRenewal(); f.advance(240000); await flush(); f.advance(30000); await flush();
+  f.advance(29999); await flush();
+  assert.equal(f.on.statusCode, 0); assert.equal(f.on.value, true);
+  assert.notEqual(f.brightness.statusCode, 0);
+  f.advance(1); await flush(); assert.notEqual(f.on.statusCode, 0);
+  assert.deepEqual(f.sent(), []);
+});
+
+test('F2 numeric grace shares expiry while availability requires current evidence', async t => {
+  const f = await sliderFixture(t);
+  f.read(); await flush(); f.advance(240000); await flush();
+  assert.notEqual(f.on.statusCode, 0);
+  f.advance(9999); await flush();
+  for (const c of [f.volume, f.brightness]) {
+    assert.equal(await c.handleGetRequest({}), 22);
+  }
+  f.advance(1); await flush();
+  assert.ok([f.volume, f.brightness].every(c => c.statusCode !== 0));
+  const events = [];
+  f.on.on('change', e => events.push(e.newValue));
+  f.ready(); f.read(); await flush(); assert.deepEqual(events, [true]);
+  assert.ok([f.volume, f.brightness].every(c => c.value === 22 && c.statusCode === 0));
+});
+
+for (const [index, percentage] of nominal.entries()) {
+  test('F2 synthetic Brightness mapping ' + (index + 1), async t => {
+    const f = await sliderFixture(t, syntheticLevels);
+    const p = f.dispatch([[5, percentage]], {});
+    await flush(); assert.deepEqual(f.sent(), [{ level: index + 1 }]);
+    await f.accept(); assert.deepEqual(f.callbacks, []);
+    f.read({ level: index + 1, hardwarePercentage: percentage });
+    assert.deepEqual(await p, { 5: 0 });
+    assert.deepEqual([f.volume.value, f.brightness.value], [percentage, percentage]);
+    assert.deepEqual(f.callbacks, [5]);
+  });
+}
+
+test('F2 quantised Brightness callback restores 22 after 25', async t => {
+  const f = await sliderFixture(t);
+  const events = [];
+  f.brightness.on('change', e => events.push(e.newValue));
+  const p = f.dispatch([[5, 25]], {});
+  await f.accept(); assert.deepEqual(f.callbacks, []);
+  f.read(); assert.deepEqual(await p, { 5: 0 });
+  assert.equal(f.brightness.value, 22, 'Brightness cache must reconcile 25 to 22');
+  assert.ok(events.includes(25)); assert.equal(f.volume.value, 22);
+  // Drain the telemetry refresh. An exact live pair now suppresses a second publication,
+  // so no unrelated notification can repair a missing post-callback reconciliation.
+  await flush();
+  assert.deepEqual(await f.dispatch([[5, 25]], {}), { 5: 0 });
+  assert.equal(f.brightness.value, 22, 'Brightness cache must reconcile 25 to 22');
+  assert.deepEqual(await f.dispatch([[5, 29]], {}), { 5: 0 });
+  assert.equal(f.brightness.value, 22);
+  const high = f.write(49); await f.accept(); f.read(highPair);
+  assert.deepEqual(await high, { 3: 0 });
+  assert.deepEqual([f.brightness.value, f.volume.value], [40, 40]);
+  assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+});
+
+for (const first of [true, false]) {
+  test('F2 On false alongside Brightness ' + first, async t => {
+    const f = await sliderFixture(t);
+    const rows = [[6, false], [5, 25]];
+    const result = f.dispatch(first ? rows : rows.reverse(), {});
+    await flush(); assert.deepEqual(f.sent(), [setLow], 'On false must not block Brightness');
+    assert.deepEqual(f.callbacks, [6]); assert.equal(f.on.value, true);
+    f.read(); await flush(); assert.deepEqual(f.callbacks, [6]);
+    await f.accept(); assert.deepEqual(await result, { 5: 0, 6: 0 });
+    assert.deepEqual(f.callbacks, [6, 5]); assert.equal(f.brightness.value, 22); assert.equal(f.on.value, true);
+    const denied = await f.dispatch([[6, false], [5, 35]], {});
+    assert.equal(denied[6], 0); assert.notEqual(denied[5], 0); assert.deepEqual(f.sent(), [setLow]);
+  });
+  for (const play of [[2, 0], [4, true]]) {
+    test('F2 grouped Play ' + play[0] + ' Brightness first ' + first, async t => {
+      const f = await sliderFixture(t);
+      const rows = [[5, 25], play, [6, false]];
+      const p = f.dispatch(first ? rows : rows.reverse(), {});
+      await flush(); assert.deepEqual(f.sent(), [setLow]);
+      await f.accept(); assert.deepEqual(f.sent(), [setLow]);
+      f.read(); await flush(); assert.deepEqual(f.sent(), [setLow, startPlay]);
+      assert.deepEqual(f.callbacks, [6, 5]);
+      await f.accept(); f.media(false);
+      assert.deepEqual(await p, { 6: 0, 5: 0, [play[0]]: 0 });
+    });
+  }
+  test('F2 competing surfaces invalidate dependent Play ' + first, async t => {
+    const f = await sliderFixture(t);
+    const rows = [[3, 25], [5, 40], [2, 0]];
+    const p = f.dispatch(first ? rows : rows.reverse(), {});
+    await flush(); assert.deepEqual(f.sent(), [], 'ambiguous Volume must not publish');
+    assert.ok(Object.values(await p).every(v => v !== 0));
+    assert.deepEqual(f.callbacks.sort(), [2, 3, 5]);
+  });
+  test('F2 rapid busy writes ' + first, async t => {
+    const f = await sliderFixture(t);
+    const [a, b] = first ? [5, 3] : [3, 5];
+    const p = f.dispatch([[a, 25]], {});
+    await f.accept();
+    for (const iid of [b, a, b]) {
+      const response = await f.dispatch([[iid, 40]], {});
+      assert.equal(response[iid], f.hap.HAPStatus.RESOURCE_BUSY);
+    }
+    f.read(); assert.equal((await p)[a], 0); await flush();
+    assert.deepEqual(f.sent(), [setLow]);
+    assert.equal(f.brightness.value, 22); assert.equal(f.volume.value, 22);
+  });
+}
+
+test('F2 restricted and invalid visible Brightness withholds Play', async t => {
+  const f = await sliderFixture(t);
+  for (const value of [0, 1, 2, 3, 4, 5, 22.5, 21, 30, 39, 50, 70, 100]) {
+    const p = f.dispatch([[2, 0], [5, value]], {});
+    await flush(); assert.deepEqual(f.sent(), []);
+    const r = await p; assert.notEqual(r[2], 0); assert.notEqual(r[5], 0);
+  }
+  const hidden = f.dispatch([[5, 101], [2, 0]], {});
+  await flush(); assert.deepEqual(f.sent(), [startPlay]); await f.accept(); f.media(false);
+  assert.deepEqual(await hidden, { 5: -70410, 2: 0 });
+});
+
+for (const mode of ['slider', 'playback', 'different', 'undefined', 'later']) {
+  test('F2 independent origin ' + mode, async t => {
+    const layout = mode === 'slider' ? { ...groupedLayout, volumeSlider: 'separate' }
+      : mode === 'playback' ? { ...groupedLayout, playbackSwitch: 'separate' } : groupedLayout;
+    const f = await sliderFixture(t, { layout }), connection = mode === 'undefined' ? undefined : {};
+    const play = mode === 'playback' ? [4, true] : [2, 0];
+    const p = f.dispatch([play], connection);
+    if (mode === 'later') {
+      await Promise.resolve();
+    }
+    const v = f.dispatch([[5, 25]], mode === 'different' ? {} : connection);
+    await flush();
+    assert.deepEqual(f.sent(), [startPlay], 'independent requests must not manufacture association');
+    assert.notEqual((await v)[5], 0);
+    await f.accept(); f.media(false); assert.equal((await p)[play[0]], 0);
+    assert.deepEqual(f.sent(), [startPlay]);
+  });
+}
+
+for (const mode of ['partial', 'malformed', 'contradiction', 'disconnect', 'offline', 'headphones', 'dispose', 'ack timeout', 'broker only']) {
+  test('F2 confirmation failure ' + mode, async t => {
+    const f = await sliderFixture(t);
+    f.read(lowPair, { retain: true }); await flush();
+    const p = f.dispatch([[5, 25], [2, 0]], {});
+    await flush(); assert.deepEqual(f.sent(), [setLow]);
+    if (mode === 'broker only') {
+      await f.accept(); assert.deepEqual(f.callbacks, []); f.advance(5000);
+    } else {
+      f.read(); await flush(); assert.deepEqual(f.callbacks, []);
+      switch (mode) {
+      case 'partial': f.read({ hardwarePercentage: 22 }); break;
+      case 'malformed': f.read({ hardwarePercentage: -1 }); break;
+      case 'contradiction': f.read(highPair); break;
+      case 'disconnect': f.wire().client.emit('close'); break;
+      case 'offline': f.online('offline'); break;
+      case 'headphones': f.output({ ...speaker, connected: [{}] }); break;
+      case 'dispose': f.manager.stop(); break;
+      case 'ack timeout': f.advance(3000); break;
+      }
+    }
+    const result = await p;
+    assert.notEqual(result[5], 0); assert.notEqual(result[2], 0);
+    if (mode !== 'disconnect') {
+      f.read(); await flush();
+    }
+    assert.deepEqual(f.sent(), [setLow]); assert.deepEqual(f.callbacks.sort(), [2, 5]);
+  });
+}
+
+for (const delay of [4000, 4001]) {
+  test('F2 grouped shared deadline ' + delay, async t => {
+    const f = await sliderFixture(t);
+    const p = f.dispatch([[5, 25], [2, 0]], {});
+    await f.accept(); f.advance(delay); f.read(); await flush();
+    assert.deepEqual(f.sent(), delay === 4000 ? [setLow, startPlay] : [setLow]);
+    if (delay === 4000) {
+      await f.accept(); f.advance(1000);
+    }
+    const r = await p; assert.equal(r[5], 0); assert.notEqual(r[2], 0);
+  });
+}
+
+test('F2 priority Pause from separate switch after grouped Play invocation', async t => {
+  const f = await sliderFixture(t, { layout: { ...groupedLayout, playbackSwitch: 'separate' } });
+  const p = f.dispatch([[5, 25], [2, 0]], {});
+  await f.accept(); f.read(); await f.accept();
+  const pause = f.dispatch([[4, false]], {});
+  await flush(); assert.deepEqual(f.sent(), [setLow, startPlay, pauseNow]);
+  const result = await p; assert.equal(result[5], 0); assert.notEqual(result[2], 0);
+  await f.accept(); f.media(true); assert.deepEqual(await pause, { 4: 0 });
+});
+
+for (const mode of ['external', 'nested', 'shutdown', 'pause']) {
+  test('F2 reentrant Brightness completion ' + mode, async t => {
+    const f = await sliderFixture(t);
+    f.read(); await flush();
+    let nested;
+    f.brightness.once('change', e => {
+      assert.equal(e.newValue, 29);
+      switch (mode) {
+      case 'external': f.read(highPair); break;
+      case 'nested': nested = f.write(40); break;
+      case 'shutdown': f.online('offline'); break;
+      case 'pause': nested = f.dispatch([[4, false]], {}); break;
+      }
+    });
+    const p = await f.dispatch(mode === 'nested' ? [[5, 29]] : [[5, 29], [2, 0]], {});
+    assert.equal(p[5], 0);
+    if (mode === 'nested') {
+      assert.equal((await nested)[3], f.hap.HAPStatus.RESOURCE_BUSY);
+    } else {
+      assert.notEqual(p[2], 0);
+    }
+    if (mode === 'pause') {
+      assert.deepEqual(await nested, { 4: 0 });
+    }
+    for (const c of [f.volume, f.brightness]) {
+      if (mode === 'shutdown') {
+        assert.notEqual(c.statusCode, 0);
+      } else {
+        assert.equal(c.value, mode === 'external' ? 40 : 22);
+      }
+    }
+    assert.deepEqual(f.sent(), []);
+  });
+}
+
+test('F2 separate slider capability withdrawal and restoration preserve recipient', async t => {
+  const f = await sliderFixture(t, { layout: bothSeparate });
+  f.read(); await flush(); f.boxes[0].generation = undefined; await f.c.discover(); await flush();
+  assert.ok([f.on, f.volume, f.brightness].every(ch => ch.statusCode !== 0));
+  assert.notEqual((await f.dispatch([[5, 25]], {}))[5], 0);
+  f.boxes[0].generation = 'tng'; await f.c.discover(); f.ready(); f.read(highPair); await flush();
+  assert.equal(f.accessories.length, 3);
+  assert.equal(f.brightness.value, 40); assert.equal(f.on.value, true);
+  assert.equal(f.brightness.statusCode, 0); assert.deepEqual(f.sent(), []);
+});
+
+test('F2 On callback rechecks offline evidence without taking command ownership', async t => {
+  const f = await sliderFixture(t);
+  f.on.once('change', () => f.online('offline'));
+  assert.deepEqual(await f.dispatch([[6, false]], {}), { 6: 0 });
+  assert.equal(f.on.value, false); assert.equal(f.on.statusCode, 0);
+  f.online(); await flush(); assert.equal(f.on.value, true);
+  assert.deepEqual(f.sent(), []);
+});
+
+test('F2 separate control failures and shutdown cannot leak across recipients', async t => {
+  const f = await sliderFixture(t, { layout: bothSeparate });
+  const original = f.control.updateValue;
+  f.control.updateValue = () => {
+    throw Error('synthetic Switch update failure');
+  };
+  f.media(false); f.read(highPair); await flush();
+  assert.equal(f.brightness.value, 40); assert.equal(f.volume.value, 40);
+  f.control.updateValue = original; await f.refresh();
+  assert.equal(f.control.value, true);
+  const p = f.dispatch([[5, 25]], {});
+  await f.accept(); f.manager.stop(); f.read(); await flush();
+  assert.notEqual((await p)[5], 0);
+  assert.ok([f.on, f.brightness, f.volume, f.control].every(c => c.statusCode !== 0));
+  assert.deepEqual(f.callbacks, [5]); assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('F2 second device retains independent slider evidence under shared capacity', async t => {
+  const f = await combinedFixture(t, bothSpeakers);
+  f.ready(other);
+  const h = await nativeHost(t, f, true, groupedLayout);
+  const { productionAccessoryUuid } = await import('../dist/productionAccessories.js');
+  const [a, b] = [main, other].map(route => h.accessories.find(box =>
+    box.UUID === productionAccessoryUuid({ hap: h.hap }, route.accountUuid, route.macAddress))
+    .getService(h.hap.Service.Lightbulb).getCharacteristic(h.hap.Characteristic.Brightness));
+  const p = a.handleSetRequest(25, {}); await flush();
+  await assert.rejects(b.handleSetRequest(40, {}), err => err === h.hap.HAPStatus.RESOURCE_BUSY);
+  await f.accept(); const second = b.handleSetRequest(40, {}); await f.accept();
+  f.read(highPair, {}, other); await second; f.read(); await p; await h.refresh();
+  assert.deepEqual([a.value, b.value], [22, 40]); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
 });
