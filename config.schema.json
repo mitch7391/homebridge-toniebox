@@ -5,7 +5,9 @@
   "strictValidation": false,
   "schema": {
     "type": "object",
-    "required": ["name"],
+    "required": [
+      "name"
+    ],
     "additionalProperties": false,
     "properties": {
       "name": {
@@ -26,17 +28,84 @@
       "playbackSwitch": {
         "title": "Playback Switch",
         "type": "string",
-        "enum": ["disabled", "grouped", "separate"],
+        "enum": [
+          "disabled",
+          "grouped",
+          "separate"
+        ],
         "default": "grouped",
-        "description": "Choose disabled to hide this control, grouped to show it on the Toniebox or separate to pair a new accessory. Requires command permission. Restart Homebridge after changes. Moving controls may require room reassignment and updates to scenes and automations."
+        "description": "Legacy compatibility. Choose disabled to hide this control, grouped to show it on the Toniebox or separate to pair a new accessory. Requires command permission. Restart Homebridge after changes. Moving controls may require room reassignment and updates to scenes and automations."
       },
       "volumeSlider": {
         "title": "Volume Slider (Lightbulb)",
         "type": "string",
-        "enum": ["disabled", "grouped", "separate"],
+        "enum": [
+          "disabled",
+          "grouped",
+          "separate"
+        ],
         "default": "disabled",
-        "description": "HomeKit treats this slider as a light. Lighting commands, scenes and automations that change brightness may change speaker volume. On/Off shows availability and does not control Toniebox power or playback. Choose disabled to hide this control, grouped to show it on the Toniebox or separate to pair a new accessory. Requires command permission. Restart Homebridge after changes. Moving controls may require room reassignment and updates to scenes and automations."
+        "description": "Legacy compatibility. HomeKit treats this slider as a light. Lighting commands, scenes and automations that change brightness may change speaker volume. On/Off shows availability and does not control Toniebox power or playback. Choose disabled to hide this control, grouped to show it on the Toniebox or separate to pair a new accessory. Requires command permission. Restart Homebridge after changes. Moving controls may require room reassignment and updates to scenes and automations."
+      },
+      "platform": {
+        "type": "string",
+        "enum": [
+          "Toniebox",
+          "homebridge-toniebox.Toniebox"
+        ]
+      },
+      "debug": {
+        "type": "boolean",
+        "title": "Enable Global Debug",
+        "default": false,
+        "description": "Include sanitised account and device diagnostics without enabling Homebridge Debug."
+      },
+      "devices": {
+        "type": "array",
+        "maxItems": 100,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "accessoryId"
+          ],
+          "properties": {
+            "accessoryId": {
+              "type": "string",
+              "minLength": 36,
+              "maxLength": 36,
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+            },
+            "playbackSwitch": {
+              "title": "Playback Switch",
+              "type": "string",
+              "enum": [
+                "disabled",
+                "grouped",
+                "separate"
+              ],
+              "default": "grouped"
+            },
+            "volumeSlider": {
+              "title": "Volume Slider (Lightbulb)",
+              "type": "string",
+              "enum": [
+                "disabled",
+                "grouped",
+                "separate"
+              ],
+              "default": "disabled"
+            },
+            "debug": {
+              "type": "boolean",
+              "default": false,
+              "title": "Enable Debug for this Toniebox"
+            }
+          }
+        }
       }
     }
-  }
+  },
+  "customUi": true,
+  "headerDisplay": "<img src=\"https://raw.githubusercontent.com/mitch7391/homebridge-toniebox/1447c02d1fef0dba01310b8fa443745d8d2a9802/docs/assets/homebridge-toniebox-logo.png\" alt=\"Homebridge Toniebox\" width=\"240\" class=\"d-block mx-auto img-fluid\">\n\n## Toniebox Settings\n\nConnect your Tonies account and choose how your Tonieboxes appear in Apple Home."
 }

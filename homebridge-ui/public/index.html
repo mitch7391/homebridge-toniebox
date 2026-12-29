@@ -1,0 +1,80 @@
+<style>
+  .tonie {max-width: 690px; margin: auto; padding: 6px 12px 16px; min-width: 0;}
+  .tonie header {text-align: center; margin-bottom: 1.15rem}
+  .tonie h2 {font-size: 1.35rem; margin: .5rem 0 .3rem}
+  .tonie h3 {font-size: 1.08rem; margin: 1.25rem 0 .65rem; border-bottom: 1px solid #8886; padding-bottom: .5rem}
+  .tonie p, .tonie details {font-size: .9rem; line-height: 1.45; margin: .4rem 0}
+  .tonie label {display: block; font-weight: 500; margin: .35rem 0}
+  .tonie .pair {display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .2rem 1rem}
+  .tonie .pair label {min-width: 0}
+  .tonie select, .tonie .form-control {margin-top: .3rem; width: 100%}
+  .tonie input[type=checkbox] {vertical-align: middle; width: 1.1rem; height: 1.1rem; margin-right: .35rem; accent-color: #7751af}
+  .tonie details {margin-top:.9rem}
+  .tonie summary {font-weight: 600; cursor:pointer}
+  .tonie [hidden] {display: none !important}
+  .tonie #tabs {display: flex; flex-wrap: wrap; gap:.35rem; margin:.7rem 0}
+  .tonie #tabs button {overflow-wrap:anywhere; max-width:100%; border:1px solid #8888; border-radius: 7px; padding:.48rem .85rem; background:transparent; color:inherit}
+  .tonie #tabs button[aria-pressed=true] {background:#6941a0; border-color:#6941a0; color:white}
+  @media (max-width: 500px) {.tonie .pair {grid-template-columns:minmax(0,1fr)} .tonie {padding:4px}}
+</style>
+<main class="tonie">
+  <header>
+    <img id="logo" src="https://raw.githubusercontent.com/mitch7391/homebridge-toniebox/1447c02d1fef0dba01310b8fa443745d8d2a9802/docs/assets/homebridge-toniebox-logo.png"
+      alt="Homebridge Toniebox" width="240" class="d-block mx-auto img-fluid" referrerpolicy="no-referrer">
+    <h2>Toniebox Settings</h2>
+    <p>Connect your Tonies account and choose how your Tonieboxes appear in Apple Home.</p>
+  </header>
+  <p role="alert" id="notice"></p>
+  <fieldset id="settings" disabled>
+    <h3>Tonies Account</h3>
+    <label>Platform Name<input class="form-control" id="name" required></label>
+    <div class="pair">
+      <label>Username<input class="form-control" id="username" autocomplete="username"></label>
+      <label>Password<input class="form-control" id="password" type="password" autocomplete="current-password"></label>
+    </div>
+    <p>Homebridge stores your password in config.json without encryption.</p>
+    <h3>Toniebox Device Settings</h3>
+    <p id="discovery" role="status"></p>
+    <div id="tabs" role="group" aria-label="Tonieboxes"></div>
+    <section id="device" hidden>
+      <p id="historical" hidden>Previously configured, absent from the last complete discovery.
+        Changes apply if this Toniebox returns.</p>
+      <div class="pair">
+        <label>Playback Switch
+          <select id="playbackSwitch" class="form-select">
+            <option value="disabled">Disabled</option><option value="grouped">Grouped</option><option value="separate">Separate</option>
+          </select>
+        </label>
+        <label>Volume Slider
+          <select id="volumeSlider" class="form-select">
+            <option value="disabled">Disabled</option><option value="grouped">Grouped</option><option value="separate">Separate</option>
+          </select>
+        </label>
+      </div>
+      <label><input id="deviceDebug" type="checkbox">Enable Debug for this Toniebox</label>
+      <p>Log sanitised availability and command outcomes for this device only.</p>
+      <div id="retire" hidden>
+        <label><input id="forget" type="checkbox">Remove this device’s saved preferences on Save</label>
+        <button id="remove" type="button" class="btn btn-outline-danger" disabled>Remove settings</button>
+        <p>This only clears its settings. If rediscovered, it will use any earlier platform settings or the built-in defaults.</p>
+      </div>
+    </section>
+    <div id="guide" hidden>
+      <p>Apple Home treats the slider as a light. Broad lighting commands can change volume. On/Off shows availability and does not control power or playback.</p>
+      <details>
+        <summary>Grouping, pairing and scenes</summary>
+        <p>Grouped controls stay on the speaker. Separate controls may need new pairing and room assignment.
+          Moving controls may affect scenes and automations. Separate accessories cannot guarantee Volume before Play
+          and may show duplicate Battery alerts.</p>
+        <p>These preferences do not enable commands. If names match, compare the suffix with the speaker serial number
+          in Apple Home or rename the device in the Tonies app, then refresh discovery.</p>
+      </details>
+    </div>
+    <h3>Additional Settings</h3>
+    <label><input id="debug" type="checkbox">Enable Global Debug</label>
+    <p>Log sanitised account, discovery and connection events plus diagnostics for every device.
+      Turning this off keeps individual Debug preferences. Homebridge Debug Mode is not required.</p>
+    <p>Save and restart Homebridge to apply changes.</p>
+  </fieldset>
+</main>
+<script type="module" src="./app.mjs"></script>

@@ -42,6 +42,7 @@
     "typescript-eslint": "^8.67.0"
   },
   "dependencies": {
+    "@homebridge/plugin-ui-utils": "2.2.7",
     "mqtt": "5.16.1",
     "ws": "8.22.0"
   }

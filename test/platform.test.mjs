@@ -147,3 +147,21 @@ test('F2 schema settings and migration warnings match startup contract', () => {
   assert.match(schema.properties.volumeSlider.description, /Lighting commands.*brightness.*volume.*On\/Off.*power.*playback/);
   assert.equal(schema.properties.enablePlaybackCommands, undefined);
 });
+
+test('D1 standalone schema validates records independently of the UI', async () => {
+  const { createRequire } = await import('node:module');
+  const Ajv = createRequire(import.meta.url)('ajv');
+  const document = JSON.parse(readFileSync(new URL('../config.schema.json', import.meta.url)));
+  assert.equal(document.customUi, true);
+  assert.match(document.headerDisplay, /width="240"/);
+  const validate = new Ajv({ formats: { password: /.*/ } }).compile(document.schema);
+  const block = { platform: 'Toniebox', name: 'Lab', volumeSlider: 'grouped' };
+  const row = { accessoryId: '12345678-1234-4210-8123-123456789abc' };
+  assert.equal(validate(block), true);
+  assert.equal(validate({ ...block, devices: [row], debug: true }), true);
+  assert.equal(validate({ ...block, devices: Array(101).fill(row) }), false);
+  for (const bad of [{}, { accessoryId: 'bad' }, { ...row, debug: 1 }, { ...row, playbackSwitch: 'Grouped' },
+    { ...row, volumeSlider: 'inherit' }, { ...row, enablePlaybackCommands: true }]) {
+    assert.equal(validate({ ...block, devices: [bad] }), false);
+  }
+});

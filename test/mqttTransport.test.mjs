@@ -2698,7 +2698,7 @@ async function combinedFixture(t, options = {}) {
 }
 const setLow = { level: 4 }, startPlay = { action: 'start' }, pauseNow = { action: 'pause' };
 
-async function nativeHost(t, f, enabled = true, layout) {
+async function nativeHost(t, f, enabled = true, layout, diagnostic) {
   const { ProductionAccessories } = await import('../dist/productionAccessories.js');
   const { PlatformAccessory } = await import('../node_modules/homebridge/dist/platformAccessory.js');
   const hap = require('@homebridge/hap-nodejs');
@@ -2706,7 +2706,7 @@ async function nativeHost(t, f, enabled = true, layout) {
   const api = { hap, platformAccessory: PlatformAccessory, publishExternalAccessories(_plugin, list) {
     accessories.push(...list);
   } };
-  const manager = new ProductionAccessories(api, f.c, assert.fail, f.presentationTiming, { enablePlaybackCommands: enabled, layout });
+  const manager = new ProductionAccessories(api, f.c, assert.fail, f.presentationTiming, { enablePlaybackCommands: enabled, layout, diagnostic });
   f.presentations.push(manager);
   f.observePresentation?.(() => manager.refresh());
   const refresh = async () => {
@@ -4086,4 +4086,33 @@ test('F2 second device retains independent slider evidence under shared capacity
   await f.accept(); const second = b.handleSetRequest(40, {}); await f.accept();
   f.read(highPair, {}, other); await second; f.read(); await p; await h.refresh();
   assert.deepEqual([a.value, b.value], [22, 40]); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+});
+
+test('D1 mixed restricted authority never follows another speaker layout or Debug preference', async t => {
+  const f = await combinedFixture(t, { both: true, permissions: [main] });
+  f.ready(other);
+  const { productionAccessoryUuid } = await import('../dist/productionAccessories.js');
+  const hap = require('@homebridge/hap-nodejs');
+  const id = route => productionAccessoryUuid({ hap }, route.accountUuid, route.macAddress);
+  const events = [];
+  const h = await nativeHost(t, f, true, { resolve: uuid => uuid === id(main) ? { ...groupedLayout, debug: true }
+    : { playbackSwitch: 'separate', volumeSlider: 'separate', debug: false } }, m => events.push(m));
+  const [a, b] = [main, other].map(route => h.accessories.find(box => box.UUID === id(route)));
+  const { Service: S, Characteristic: C } = hap;
+  assert.equal(h.accessories.length, 3);
+  assert.equal(b.getService(S.SmartSpeaker).testCharacteristic(C.Volume), false);
+  assert.ok(h.accessories.find(box => box !== a && box !== b).getService(S.Switch));
+  assert.equal(h.accessories.filter(box => box.getService(S.Lightbulb)).length, 1);
+  assert.ok(h.accessories.every(box => box.getService(S.Battery)));
+  assert.deepEqual(f.sent(), []);
+  const brightness = a.getService(S.Lightbulb).getCharacteristic(C.Brightness);
+  const operation = brightness.handleSetRequest(25, {});
+  await f.accept(); f.read(); await operation; await h.refresh();
+  assert.equal(brightness.value, 22);
+  assert.deepEqual(f.sent(), [setLow]);
+  assert.ok(events.some(m => m.endsWith('Volume confirmed')));
+  const ordinal = h.accessories.filter(box => box.getService(S.SmartSpeaker)).indexOf(a) + 1;
+  assert.ok(events.every(m => m.startsWith('[Toniebox Debug] Device ' + ordinal + ' ')));
+  assert.ok(events.some(m => m.endsWith('layout Playback grouped, Volume grouped')));
+  assert.doesNotMatch(events.join(), /SYNTHETIC|PRIVATE|22%|25%/);
 });
