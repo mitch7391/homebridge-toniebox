@@ -314,6 +314,7 @@ test('commissioning build activation wires bounded observer and suppresses late 
   assert.ok(source.includes('import { COMMISSIONING_BUILD }'));
   source=source.replace(/import \{ COMMISSIONING_BUILD \} from '[^']+';/, 'const COMMISSIONING_BUILD = true;');
   source=source.replace('\'./toniebox/accountCoordinator.js\'',JSON.stringify(fakeUrl));
+  source=source.replace('\'./deviceCatalogue.js\'', JSON.stringify(new URL('./deviceCatalogue.js', runtimeUrl).href));
   const { PlatformRuntime: EnabledRuntime }=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
   const logs=[]; const runtime=new EnabledRuntime(credentials,{ info:m=>logs.push(m),warn:m=>logs.push(m) });
   runtimes.push(runtime); assert.deepEqual(fake.calls,[]); assert.deepEqual(logs,[]);
@@ -564,4 +565,89 @@ test('F2 missing settings preserve E defaults', async () => {
   } } });
   f.runtime.launch(); await drain();
   assert.deepEqual(layout, { playbackSwitch: 'grouped', volumeSlider: 'disabled' });
+});
+
+const selector = '12345678-1234-4abc-8def-123456789abc';
+const disabled = { playbackSwitch: 'disabled', volumeSlider: 'disabled', debug: false };
+async function resolved(config, options = {}) {
+  let layout;
+  const f = fixture({ ...options, config: { ...credentials, ...config }, dependencies: {
+    presentationFactory: (_, enabled, modes) => {
+      assert.equal(enabled, false);
+      layout = modes;
+      return { stop() {} };
+    },
+  } });
+  f.runtime.launch(); await drain();
+  return { f, layout };
+}
+
+test('D1 startup canonical lookup is detached and an individual record resets missing fields', async () => {
+  const row = { accessoryId: selector.toUpperCase(), debug: true };
+  const { layout } = await resolved({ devices: [row], playbackSwitch: 'separate', volumeSlider: 'grouped' });
+  row.volumeSlider = 'grouped'; row.debug = false;
+  assert.deepEqual(layout.resolve(selector), { playbackSwitch: 'grouped', volumeSlider: 'disabled', debug: true });
+  assert.deepEqual(layout.resolve('unmatched'), { playbackSwitch: 'separate', volumeSlider: 'grouped', debug: false });
+});
+
+for (const bad of [null, 'bad', {}, Array(101).fill({ accessoryId: selector, volumeSlider: 'grouped' }),
+  Object.defineProperty([1], '0', { get() {
+    throw Error('PRIVATE');
+  } })]) {
+  test('D1 unreliable collection fails closed ' + (Array.isArray(bad) ? bad.length : String(bad)), async () => {
+    const { layout, f } = await resolved({ devices: bad, volumeSlider: 'separate' });
+    assert.deepEqual(layout.resolve(selector), disabled);
+    assert.deepEqual(layout.resolve('other'), disabled);
+    assert.doesNotMatch(f.logs.join(' '), /PRIVATE/);
+    assert.deepEqual(f.credentials, credentials);
+  });
+}
+
+test('D1 malformed selector and bad fields are isolated with bounded sanitised warnings', async () => {
+  const row = { accessoryId: selector, playbackSwitch: 'separate', debug: 1,
+    get volumeSlider() {
+      throw Error('PRIVATE');
+    } };
+  const { layout, f } = await resolved({ devices: [null, {}, { accessoryId: selector + ' ' }, row], debug: 'true' });
+  assert.deepEqual(layout.resolve(selector), { ...disabled, playbackSwitch: 'separate' });
+  assert.deepEqual(layout.resolve('unrelated'), { ...disabled, playbackSwitch: 'grouped' });
+  assert.ok(f.levels.filter(([k]) => k === 'warn').length <= 3);
+  assert.doesNotMatch(f.logs.join(' '), /PRIVATE|SYNTHETIC|12345678|Toniebox Debug/);
+});
+
+test('D1 duplicate canonical selectors quarantine only that device, independent of order', async () => {
+  const a = { accessoryId: selector, playbackSwitch: 'separate', debug: true };
+  const b = { accessoryId: selector.toUpperCase(), volumeSlider: 'grouped' };
+  const next = { ...a, accessoryId: selector.replace('1234', 'abcd') };
+  for (const devices of [[a, b, next], [next, b, a]]) {
+    const { layout } = await resolved({ devices });
+    assert.deepEqual(layout.resolve(selector), disabled);
+    assert.equal(layout.resolve(next.accessoryId).debug, true);
+  }
+});
+
+for (const debug of [false, true]) {
+  for (const individual of [false, true]) {
+    test('D1 Debug truth table ' + [debug, individual].join('/'), async () => {
+      const { f, layout } = await resolved({ debug, devices: [{ accessoryId: selector, debug: individual }] });
+      assert.equal(layout.resolve(selector).debug, debug || individual);
+      assert.equal(layout.resolve('other').debug, debug);
+      const active = () => f.logs.filter(l => l.startsWith('[Toniebox Debug]'));
+      assert.equal(active().length > 0, debug);
+      const before = active().length;
+      for (let i = 0; i < 50; i++) {
+        f.status({ phase: 'active', connections: [{ lane: 'production', status: { connected: true, phase: 'ready', error: 'PRIVATE' } }] });
+      }
+      assert.equal(active().length - before, Number(debug));
+      assert.doesNotMatch(f.logs.join(' '), /PRIVATE|SYNTHETIC|12345678/);
+    });
+  }
+}
+
+test('D1 throwing diagnostic logger cannot prevent normal discovery or manufacture permission', async () => {
+  const { f } = await resolved({ debug: true, enablePlaybackCommands: true }, { log() {
+    throw Error('PRIVATE');
+  } });
+  assert.deepEqual(f.credentials, credentials);
+  assert.ok(f.calls.includes('discover'));
 });

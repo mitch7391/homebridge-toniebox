@@ -1,4 +1,5 @@
-import type { ControlLayout, ProductionPresentation, ProductionReader } from './productionAccessories.js';
+import { validAccessoryId } from './deviceCatalogue.js';
+import type { ControlLayout, DeviceSettings, PresentationLayout, ProductionPresentation, ProductionReader } from './productionAccessories.js';
 import { COMMISSIONING_BUILD } from './toniebox/commissioning.js';
 import { performance } from 'node:perf_hooks';
 import { createAccountCoordinator } from './toniebox/accountCoordinator.js';
@@ -10,7 +11,9 @@ export interface PlatformRuntimeOptions {
   readonly enablePlaybackCommands?: boolean;
   readonly coordinatorFactory?: (onStatus: (status: CoordinatorStatus) => void,
     onProductionChange: (notice: ProductionChange) => void, enablePlaybackCommands: boolean) => AccountCoordinator;
-  readonly presentationFactory?: (reader: ProductionReader, enablePlaybackCommands: boolean, layout: ControlLayout) => ProductionPresentation;
+  readonly presentationFactory?: (reader: ProductionReader, enablePlaybackCommands: boolean, layout: PresentationLayout) => ProductionPresentation;
+  readonly bindCatalogue?: (credentials: AuthCredentials) => void;
+  readonly staleCatalogue?: () => void;
   readonly now?: () => number;
   readonly schedule?: (callback: () => void, delayMs: number) => () => void;
   readonly jitter?: () => number;
@@ -21,6 +24,7 @@ export interface RuntimeLogger {
   warn(message: string): void;
 }
 const messages = {
+  devices: 'Invalid device settings. Check record identities, controls and Debug values.',
   playbackSwitch: 'Invalid playbackSwitch setting. Playback Switch disabled.',
   volumeSlider: 'Invalid volumeSlider setting. Volume Slider disabled.',
   starting: 'Toniebox backend starting.',
@@ -60,7 +64,9 @@ interface Alarm { cancel?: () => void }
 
 /** Homebridge lifetime adapter only: all account, routing and MQTT algorithms remain in the coordinator. */
 export class PlatformRuntime {
-  readonly #layout: ControlLayout;
+  readonly #layout: PresentationLayout;
+  readonly #globalDebug: boolean;
+  #invalidDevices = false;
   readonly #invalidControls: (keyof ControlLayout)[] = [];
   readonly #log: RuntimeLogger;
   readonly #options: PlatformRuntimeOptions;
@@ -82,7 +88,20 @@ export class PlatformRuntime {
 
   constructor(config: unknown, log: RuntimeLogger, options: PlatformRuntimeOptions = {}) {
     this.#log = log; this.#options = { ...options };
-    const mode = (key: keyof ControlLayout, fallback: ControlLayout[typeof key]) => {
+    const debug = (source: unknown) => {
+      try {
+        if (!source || typeof source !== 'object' || !Object.hasOwn(source, 'debug')) {
+          return false;
+        }
+        const value = Reflect.get(source, 'debug');
+        if (typeof value === 'boolean') {
+          return value;
+        }
+      } catch { /* Reject untrusted getters. */ }
+      this.#invalidDevices = true;
+      return false;
+    };
+    const mode = (config: unknown, key: keyof ControlLayout, fallback: ControlLayout[typeof key]) => {
       try {
         if (!config || typeof config !== 'object' || !Object.hasOwn(config, key)) {
           return fallback;
@@ -95,8 +114,56 @@ export class PlatformRuntime {
       this.#invalidControls.push(key);
       return 'disabled' as const;
     };
+    this.#globalDebug = debug(config);
+    const fallback = Object.freeze({
+      playbackSwitch: mode(config, 'playbackSwitch', 'grouped'), volumeSlider: mode(config, 'volumeSlider', 'disabled'),
+    });
+    const devices = new Map<string, DeviceSettings>();
+    const off = Object.freeze({ playbackSwitch: 'disabled', volumeSlider: 'disabled', debug: false } as const);
+    let invalidCollection = false;
+    try {
+      if (config && typeof config === 'object' && Object.hasOwn(config, 'devices')) {
+        const rows: unknown = Reflect.get(config, 'devices');
+        const count = Array.isArray(rows) ? rows.length : -1;
+        if (!Array.isArray(rows) || !Number.isSafeInteger(count) || count < 0 || count > 100) {
+          invalidCollection = true;
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row: unknown = rows[i];
+            let id: unknown;
+            try {
+              if (row && typeof row === 'object' && !Array.isArray(row) && Object.hasOwn(row, 'accessoryId')) {
+                id = Reflect.get(row, 'accessoryId');
+              }
+            } catch { /* Invalid selector. */ }
+            if (!validAccessoryId(id)) {
+              this.#invalidDevices = true;
+              continue;
+            }
+            const key = id.toLowerCase();
+            if (devices.has(key)) {
+              this.#invalidDevices = true;
+              devices.set(key, off);
+              continue;
+            }
+            devices.set(key, Object.freeze({
+              playbackSwitch: mode(row, 'playbackSwitch', 'grouped'), volumeSlider: mode(row, 'volumeSlider', 'disabled'), debug: debug(row),
+            }));
+          }
+        }
+      }
+    } catch {
+      invalidCollection = true;
+    }
+    this.#invalidDevices ||= invalidCollection;
     this.#layout = Object.freeze({
-      playbackSwitch: mode('playbackSwitch', 'grouped'), volumeSlider: mode('volumeSlider', 'disabled'),
+      ...fallback,
+      ...(devices.size || invalidCollection || this.#globalDebug ? {
+        resolve: (uuid: string) => {
+          const match = invalidCollection ? off : devices.get(uuid.toLowerCase());
+          return { ...(match ?? fallback), debug: this.#globalDebug || match?.debug === true };
+        },
+      } : {}),
     });
     try {
       if (!config || typeof config !== 'object' || Array.isArray(config)) {
@@ -135,6 +202,18 @@ export class PlatformRuntime {
       return;
     }
     this.#logged.set(key, now);
+    if (this.#globalDebug && !['volumeSlider', 'playbackSwitch', 'devices', 'presentation'].includes(key)) {
+      quietly(() => {
+        let count = '';
+        if (key === 'complete' || key === 'partial') {
+          const size = this.#coordinator?.getProductionInventory?.().devices.length;
+          if (typeof size === 'number' && Number.isInteger(size) && size >= 0 && size <= 100) {
+            count = ' Production inventory count ' + size + '.';
+          }
+        }
+        void Promise.resolve(this.#log.info('[Toniebox Debug] Account ' + key + '.' + count)).catch(() => undefined);
+      });
+    }
     try {
       const returned: unknown = key === 'rotationStarted' || key === 'rotationCompleted'
         ? this.#log.debug?.(messages[key]) : ['starting', 'missing', 'complete', 'connected', 'shutdown'].includes(key)
@@ -152,6 +231,9 @@ export class PlatformRuntime {
       return;
     }
     try {
+      if (raw.discovery !== 'complete' || raw.authority !== 'current') {
+        quietly(() => this.#options.staleCatalogue?.());
+      }
       const production = raw.connections.find(c => c.lane === 'production');
       const status = production?.status;
       const proactive = status?.replacement === 'proactive' && status.error === undefined;
@@ -200,7 +282,10 @@ export class PlatformRuntime {
       return;
     }
     this.#launched = true;
-    for (const key of this.#invalidControls) {
+    if (this.#invalidDevices) {
+      this.#notice('devices');
+    }
+    for (const key of new Set(this.#invalidControls)) {
       this.#notice(key);
     }
     if (!this.#credentials) {
@@ -254,6 +339,7 @@ export class PlatformRuntime {
         return;
       }
       const credentials = this.#credentials; this.#credentials = undefined;
+      quietly(() => this.#options.bindCatalogue?.(credentials));
       const supplied = coordinator.setCredentials(credentials);
       if (this.#stopped) {
         return;

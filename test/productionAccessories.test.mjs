@@ -107,7 +107,8 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
     };
     f.manager = new ProductionAccessories(api, f.reader, message => {
       f.logs.push(message); return options.log?.();
-    }, f.timing, { enablePlaybackCommands: options.enablePlaybackCommands, layout: options.layout });
+    }, f.timing, { enablePlaybackCommands: options.enablePlaybackCommands, layout: options.layout,
+      diagnostic: options.diagnostic, catalogue: options.catalogue });
     managers.push(f.manager);
     f.refresh = async () => {
       f.manager.refresh(); await drain();
@@ -126,6 +127,79 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
     f.observation.state.topics = { 'online-state': { session: 1, value: { onlineState: 'connected' } } };
     return f;
   };
+  await t.test('D1 three speaker layouts keep exact roles through rename, absence and replacement', async () => {
+    const a = device(), b = device('second', 'AA:BB:CC:DD:EE:02'), c = device('third', 'AA:BB:CC:DD:EE:03', 'Kitchen');
+    const primary = d => productionAccessoryUuid({ hap }, account, d.macAddress);
+    const extra = (d, role) => hap.uuid.generate(JSON.stringify(['homebridge-toniebox', role, 1, account, d.macAddress]));
+    const records = [
+      { accessoryId: primary(b), playbackSwitch: 'separate' },
+      { accessoryId: primary(c), playbackSwitch: 'disabled', volumeSlider: 'separate' },
+      { accessoryId: primary(a), volumeSlider: 'grouped', debug: true },
+      { accessoryId: extra(b, 'external-playback-switch'), volumeSlider: 'grouped' },
+    ];
+    let layout;
+    const runtime = new PlatformRuntime({ username: 'PRIVATE', password: 'PRIVATE', devices: records },
+      { info() {}, warn() {} }, { coordinatorFactory: () => ({ setCredentials: () => ({ ok: false }), stop() {} }),
+        presentationFactory: (_, __, modes) => {
+          layout = modes;
+          return { stop() {} };
+        } });
+    runtime.launch(); runtime.stop();
+    const reports = [], snapshots = [];
+    const f = expanded({ layout, diagnostic: m => reports.push(m), catalogue: list => snapshots.push(list) });
+    const byId = id => f.published.flatMap(p => p.accessories).find(accessory => accessory.UUID === id);
+    const eligible = f.reader.getSpeakerVolumePresentation;
+    f.reader.getSpeakerVolumePresentation = id => id === 'third' ? undefined : eligible(id);
+    f.inventory = inventory([a, b, c]);
+    await f.refresh();
+    assert.deepEqual(snapshots[0].map(d => d.accessoryId), [a, b, c].map(primary));
+    assert.equal(f.published.length, 4);
+    assert.ok(byId(primary(a)).getService(S.Lightbulb));
+    assert.ok(byId(primary(a)).getService(S.Switch));
+    assert.equal(byId(primary(b)).getService(S.Lightbulb), undefined);
+    assert.ok(byId(extra(b, 'external-playback-switch')).getService(S.Switch));
+    assert.equal(byId(primary(c)).getService(S.Switch), undefined);
+    assert.equal(byId(extra(c, 'external-volume-slider')), undefined);
+    f.reader.getSpeakerVolumePresentation = eligible;
+    await f.refresh();
+    assert.ok(byId(extra(c, 'external-volume-slider')).getService(S.Lightbulb));
+    const initial = byId(primary(a));
+    f.inventory = inventory([c, b]); await f.refresh();
+    const replacement = device('new', 'AA:BB:CC:DD:EE:04');
+    f.inventory = inventory([replacement, c, b, { ...a, displayName: 'PRIVATE_RENAMED' }]);
+    await f.refresh();
+    assert.equal(byId(primary(a)), initial);
+    assert.ok(byId(primary(replacement)).getService(S.Switch));
+    assert.equal(byId(primary(replacement)).getService(S.Lightbulb), undefined);
+    assert.equal(f.published.length, 6);
+    assert.ok(f.published.every(p => p.accessories[0].getService(S.Battery)));
+    assert.equal(snapshots.at(-1).at(-1).displayName, 'PRIVATE_RENAMED');
+    assert.equal(layout.resolve(productionAccessoryUuid({ hap }, 'other', a.macAddress)).volumeSlider, 'disabled');
+    assert.ok(reports.some(m => m.includes('layout Playback grouped, Volume grouped')));
+    assert.ok(reports.every(m => m.startsWith('[Toniebox Debug] Device 1 ')));
+    assert.doesNotMatch(reports.join(), /PRIVATE|Private|SYNTHETIC|AA:BB|[a-f0-9]{8}-/);
+    const count = reports.length;
+    for (let i = 0; i < 30; i++) {
+      await f.refresh();
+    }
+    assert.equal(reports.length, count);
+  });
+  await t.test('D1 catalogue contents cannot enable commands or alter verified publication', async () => {
+    const f = expanded({ enablePlaybackCommands: false,
+      layout: { resolve: () => ({ playbackSwitch: 'grouped', volumeSlider: 'grouped', debug: true }) },
+      diagnostic() {
+        throw Error('PRIVATE');
+      }, catalogue: devices => {
+        devices[0].accessoryId = 'bogus'; devices.push({ displayName: 'untrusted' });
+        return { enablePlaybackCommands: true };
+      } });
+    await f.refresh();
+    assert.equal(f.accessory().getService(S.Switch), undefined, 'catalogue must never grant Playback');
+    assert.equal(f.accessory().getService(S.Lightbulb), undefined);
+    assert.equal(f.accessory().getService(S.SmartSpeaker).testCharacteristic(C.Volume), false);
+    assert.equal(f.accessory().UUID, productionAccessoryUuid(f.api, account, mac));
+    assert.equal(f.published.length, 1);
+  });
   await t.test('F2 lifetime capacity counts actual roles with no arbitrary subset', async () => {
     const f = expanded();
     const devices = Array.from({ length: 34 }, (_, i) => device('R' + i, 'MAC' + i));

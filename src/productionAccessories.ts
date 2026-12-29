@@ -9,7 +9,16 @@ export interface ControlLayout {
   readonly playbackSwitch: Mode;
   readonly volumeSlider: Mode;
 }
-export interface PlaybackPresentationOptions { readonly enablePlaybackCommands?: boolean; readonly layout?: ControlLayout }
+export interface DeviceSettings extends ControlLayout { readonly debug: boolean }
+export interface PresentationLayout extends ControlLayout {
+  readonly resolve?: (primary: string) => DeviceSettings;
+}
+export interface PlaybackPresentationOptions {
+  readonly enablePlaybackCommands?: boolean;
+  readonly layout?: PresentationLayout;
+  readonly diagnostic?: (message: string) => void;
+  readonly catalogue?: (devices: { accessoryId: string; displayName: string }[]) => void;
+}
 type Role = 'playback' | 'slider';
 interface Recipient {
   readonly accessory: PlatformAccessory;
@@ -84,6 +93,9 @@ const owners = new WeakSet<API>();
 type BatteryKind = 'level' | 'charging' | 'low';
 interface BatterySlot extends Surface { readonly kind: BatteryKind }
 interface Entry {
+  readonly settings: DeviceSettings;
+  readonly reference: number;
+  readonly events: Map<string, number>;
   readonly uuid: string;
   current?: Characteristic;
   target?: Characteristic;
@@ -126,7 +138,9 @@ export class ProductionAccessories implements ProductionPresentation {
   readonly #api: API;
   readonly #timing: PresentationTiming;
   readonly #commands: boolean;
-  readonly #layout: ControlLayout;
+  readonly #settings: (id: string) => DeviceSettings;
+  readonly #diagnostic?: PlaybackPresentationOptions['diagnostic'];
+  readonly #catalogue?: PlaybackPresentationOptions['catalogue'];
   readonly #reserved = new Set<string>();
   readonly #warn: (message: string) => void;
   #reader?: ProductionReader;
@@ -139,8 +153,11 @@ export class ProductionAccessories implements ProductionPresentation {
   constructor(api: API, reader: ProductionReader, warn: (message: string) => void,
     timing: PresentationTiming = {}, commands: PlaybackPresentationOptions = {}) {
     this.#commands = commands.enablePlaybackCommands === true;
-    this.#layout = { playbackSwitch: commands.layout?.playbackSwitch ?? 'grouped',
-      volumeSlider: commands.layout?.volumeSlider ?? 'disabled' };
+    const fallback = { playbackSwitch: commands.layout?.playbackSwitch ?? 'grouped',
+      volumeSlider: commands.layout?.volumeSlider ?? 'disabled', debug: false };
+    this.#settings = commands.layout?.resolve ?? (() => fallback);
+    this.#diagnostic = commands.diagnostic;
+    this.#catalogue = commands.catalogue;
     this.#timing = timing; this.#api = api; this.#reader = reader; this.#warn = warn;
     // Singular platform: a second owner in the same Homebridge process must not republish externals.
     if (owners.has(api)) {
@@ -148,6 +165,47 @@ export class ProductionAccessories implements ProductionPresentation {
     } else {
       owners.add(api);
     }
+  }
+  // Per-process ordinal only. No route, inventory name, payload or dependency error is logged.
+  #event(entry: Entry, event: string): void {
+    if (!entry.settings.debug || !this.#diagnostic || this.#stopped) {
+      return;
+    }
+    try {
+      const now = performance.now();
+      if (now - (entry.events.get(event) ?? -Infinity) < 60000) {
+        return;
+      }
+      entry.events.set(event, now);
+      void Promise.resolve().then(() => {
+        if (!this.#stopped) {
+          return this.#diagnostic?.('[Toniebox Debug] Device ' + entry.reference + ' ' + event);
+        }
+      }).catch(() => undefined);
+    } catch { /* Diagnostics cannot own an operation. */ }
+  }
+  #outcome(entry: Entry, control: string, result: PlaybackRequestResult): void {
+    if (!entry.settings.debug) {
+      return;
+    }
+    try {
+      const state = result.ok ? (result.outcome === 'confirmed' ? 'confirmed' : 'already-satisfied')
+        : (result.reason === 'timeout' ? 'timeout ' : '') + (result.delivery === 'uncertain' ? 'uncertain'
+          : result.reason === 'busy' || result.reason === 'capacity' ? 'busy' : 'rejected');
+      this.#event(entry, control + ' ' + state);
+    } catch { /* Never inspect arbitrary exception contents. */ }
+  }
+  #availabilityEvents(entry: Entry, routed: boolean): void {
+    if (!entry.settings.debug) {
+      return;
+    }
+    try {
+      const report = (name: string, ok: boolean) => this.#event(entry, name + (ok ? ' available' : ' unavailable'));
+      report('Presentation', !!entry.published && !entry.failed && routed);
+      report('Playback', entry.current?.statusCode === 0);
+      report('Volume', entry.volume?.native.characteristic.statusCode === 0);
+      report('Battery', !!entry.battery?.some(b => b.kind === 'level' && b.characteristic.statusCode === 0));
+    } catch { /* Host presentation failures are isolated. */ }
   }
   #notice(kind: 'inventory' | 'publication' | 'capacity'): void {
     if (this.#warnings.has(kind) || this.#stopped) {
@@ -271,7 +329,7 @@ export class ProductionAccessories implements ProductionPresentation {
     }
     const priority = value === C.PAUSE && entry.pending?.play && !entry.pending.settled && this.#reader?.requestSpeakerVolume;
     if (entry.pause || (entry.pending && !priority)) {
-      callback(H.RESOURCE_BUSY); return;
+      this.#event(entry, 'Playback busy'); callback(H.RESOURCE_BUSY); return;
     }
     // Reserve before invoking inventory getters or dependency callbacks.
     const recipient = fromSwitch ? entry.playback : entry.primary;
@@ -312,7 +370,9 @@ export class ProductionAccessories implements ProductionPresentation {
       const result = request.call(reader, { ...target }, value === C.PLAY ? 'play' : 'pause', {
         signal: pending.controller.signal, accessory: recipient.accessory, connection,
       });
+      this.#event(entry, 'Playback submitted');
       void Promise.resolve(result).then(outcome => {
+        this.#outcome(entry, 'Playback', outcome);
         this.#finishWrite(entry, pending, this.#writeStatus(outcome));
       }).catch(() => this.#finishWrite(entry, pending, H.SERVICE_COMMUNICATION_FAILURE));
     } catch {
@@ -915,7 +975,7 @@ export class ProductionAccessories implements ProductionPresentation {
     const volume: DeviceVolume = { native, power: {} };
     entry.volume = volume;
     this.#bindVolume(entry, volume, native);
-    if (this.#layout.volumeSlider === 'grouped') {
+    if (entry.settings.volumeSlider === 'grouped') {
       this.#addSlider(entry, entry.primary, volume);
     }
   }
@@ -1033,6 +1093,7 @@ export class ProductionAccessories implements ProductionPresentation {
         const result = reader.requestSpeakerVolume(target, typeof value === 'number' ? value : NaN, {
           signal: controller.signal, accessory: recipient.accessory, connection,
         });
+        this.#event(entry, busy ? 'Volume busy' : 'Volume submitted');
         void result.then(outcome => {
           if (settled) {
             return;
@@ -1040,6 +1101,9 @@ export class ProductionAccessories implements ProductionPresentation {
           const current = this.#commandTarget(entry);
           if (recipient.failed || !current || !this.#sameTarget(target, current)) {
             cancel(); return;
+          }
+          if (!busy) {
+            this.#outcome(entry, 'Volume', outcome);
           }
           finish(busy ? H.RESOURCE_BUSY : this.#writeStatus(outcome));
         }).catch(cancel);
@@ -1165,7 +1229,7 @@ export class ProductionAccessories implements ProductionPresentation {
     }, false, connection));
     target.updateValue(this.#unavailable()); // No desired physical state is known or commanded.
     this.#addBattery(entry, primary);
-    if (this.#commands && this.#layout.playbackSwitch === 'grouped') {
+    if (this.#commands && entry.settings.playbackSwitch === 'grouped') {
       this.#addPlayback(entry, primary);
     }
     const name = speaker.getCharacteristic(C.ConfiguredName);
@@ -1186,11 +1250,13 @@ export class ProductionAccessories implements ProductionPresentation {
     name.on('set', (_value, callback) => callback(HAPStatus.NOT_ALLOWED_IN_CURRENT_STATE));
   }
   #sync(entry: Entry): void {
+    let routed: boolean;
     try {
       if ([entry.pending, entry.pause].some(p => p && !p.settled && !this.#ownsWrite(entry, p))) {
         this.#cancelWrite(entry);
       }
       const route = this.#route(entry);
+      routed = !!route;
       if (route && entry.primary) {
         const name = entry.primary.accessory.getService(this.#api.hap.Service.SmartSpeaker)!
           .getCharacteristic(this.#api.hap.Characteristic.ConfiguredName);
@@ -1269,7 +1335,9 @@ export class ProductionAccessories implements ProductionPresentation {
       }
     } catch { /* Fault one accessory, never the backend or unrelated accessories. */
       this.#fault(entry);
+      routed = false;
     }
+    this.#availabilityEvents(entry, routed);
   }
   #fault(entry: Entry): void {
     this.#cancelWrite(entry);
@@ -1301,8 +1369,11 @@ export class ProductionAccessories implements ProductionPresentation {
   #publish(device: string, uuid: string, role: Role | undefined, epoch: object): void {
     let entry = this.#entries.get(device);
     if (!role) {
-      entry = { uuid: device, failed: false, controlGeneration: 0, switchPresentation: {}, targetPresentation: {} };
+      const settings = this.#settings(device);
+      entry = { settings, reference: this.#entries.size + 1, events: new Map(),
+        uuid: device, failed: false, controlGeneration: 0, switchPresentation: {}, targetPresentation: {} };
       this.#entries.set(device, entry);
+      this.#event(entry, 'layout Playback ' + settings.playbackSwitch + ', Volume ' + settings.volumeSlider);
     }
     if (!entry || entry.failed || (role && !entry.published)) {
       return;
@@ -1389,18 +1460,27 @@ export class ProductionAccessories implements ProductionPresentation {
           const desired: { device: string; uuid: string; role?: Role }[] = [];
           for (const d of inventory.devices) {
             const device = productionAccessoryUuid(this.#api, inventory.accountUuid, d.macAddress);
+            const settings = this.#entries.get(device)?.settings ?? this.#settings(device);
             desired.push({ device, uuid: device });
             const roleUuid = (key: string) => this.#api.hap.uuid.generate(
               JSON.stringify([PLUGIN_NAME, key, 1, inventory.accountUuid, d.macAddress.toUpperCase()]));
-            if (this.#commands && this.#layout.playbackSwitch === 'separate') {
+            if (this.#commands && settings.playbackSwitch === 'separate') {
               desired.push({ device, uuid: roleUuid('external-playback-switch'), role: 'playback' });
             }
-            if (this.#layout.volumeSlider === 'separate' && this.#configured(d.routeId)) {
+            if (settings.volumeSlider === 'separate' && this.#configured(d.routeId)) {
               desired.push({ device, uuid: roleUuid('external-volume-slider'), role: 'slider' });
             }
           }
           if (new Set(desired.map(d => d.uuid)).size !== desired.length) {
             throw new Error('Ambiguous presentation UUID');
+          }
+          if (this.#catalogue) {
+            try {
+              const devices = inventory.devices.map(d => ({
+                accessoryId: productionAccessoryUuid(this.#api, inventory.accountUuid, d.macAddress), displayName: d.displayName ?? 'Toniebox',
+              }));
+              this.#catalogue(devices);
+            } catch { /* Catalogue failure cannot affect publication. */ }
           }
           const missing = desired.filter(d => !this.#reserved.has(d.uuid));
           // Admit the entire missing set or none of it. Historical reservations count too.
@@ -1414,6 +1494,10 @@ export class ProductionAccessories implements ProductionPresentation {
               this.#publish(device, uuid, role, epoch);
             }
           }
+        } else {
+          try {
+            this.#catalogue?.([]);
+          } catch { /* A degraded catalogue cannot affect presentation. */ }
         }
         for (const entry of this.#entries.values()) {
           if (this.#stopped || this.#epoch !== epoch) {
@@ -1422,6 +1506,9 @@ export class ProductionAccessories implements ProductionPresentation {
           this.#sync(entry);
         }
       } catch {
+        try {
+          this.#catalogue?.([]);
+        } catch { /* Keep the original fault isolated. */ }
         for (const entry of this.#entries.values()) {
           this.#fault(entry);
         }
