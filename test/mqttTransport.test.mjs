@@ -2705,8 +2705,9 @@ async function nativeHost(t, f, enabled = true, layout, diagnostic) {
   const accessories = [];
   const api = { hap, platformAccessory: PlatformAccessory, publishExternalAccessories(_plugin, list) {
     accessories.push(...list);
+    return f.publication?.(list[0], hap);
   } };
-  const manager = new ProductionAccessories(api, f.c, assert.fail, f.presentationTiming, { enablePlaybackCommands: enabled, layout, diagnostic });
+  const manager = new ProductionAccessories(api, f.c, f.notice ?? assert.fail, f.presentationTiming, { enablePlaybackCommands: enabled, layout, diagnostic });
   f.presentations.push(manager);
   f.observePresentation?.(() => manager.refresh());
   const refresh = async () => {
@@ -2729,7 +2730,7 @@ async function dispatchFixture(t, f, layout) {
   const playbackBox = host.accessories.find(a => a.getService(S.Switch));
   const control = playbackBox.getService(S.Switch).getCharacteristic(C.On);
   const volume = speakerService.getCharacteristic(C.Volume);
-  const calls = [], callbacks = [], cache = [];
+  const calls = [], callbacks = [], cache = [], afterSet = [];
   const lightBox = host.accessories.find(a => a.getService(S.Lightbulb));
   const light = lightBox?.getServiceById(S.Lightbulb, 'volume-slider');
   const brightness = light?.getCharacteristic(C.Brightness), on = light?.getCharacteristic(C.On);
@@ -2748,6 +2749,7 @@ async function dispatchFixture(t, f, layout) {
       handler(value, status => {
         callbacks.push(ch.iid);
         done(status);
+        afterSet.shift()?.(ch.iid, status);
         if (ch === volume) {
           cache.push(ch.value);
         }
@@ -2763,7 +2765,7 @@ async function dispatchFixture(t, f, layout) {
     hapServer.handleSetCharacteristics(connection, { characteristics: rows.map(([iid, value]) => ({ aid: 1, iid, value })) },
       (error, response) => resolve(error ?? Object.fromEntries(response.characteristics.map(c => [c.iid, c.status]))));
   });
-  return { ...host, accessory, speakerService, dispatch, calls, callbacks, volume, cache, target, control, brightness, on };
+  return { ...host, accessory, speakerService, dispatch, calls, callbacks, volume, cache, target, control, brightness, on, afterSet };
 }
 for (const order of ['Volume first', 'Play first', 'Switch first']) {
   test('D2 actual HAP ordered ' + order, async t => {
@@ -3544,8 +3546,10 @@ for (const mode of ['offline', 'newer', 'session', 'nested write', 'pause']) {
     const result = mode === 'nested write' ? await f.write(29) : await f.scene(29);
     assert.equal(result[3], 0);
     if (mode === 'nested write') {
-      assert.equal((await nested)[3], f.hap.HAPStatus.RESOURCE_BUSY);
-      assert.deepEqual(f.callbacks, [3, 3]); assert.equal(f.volume.value, 22);
+      await f.accept(); f.read(highPair);
+      assert.equal((await nested)[3], 0);
+      assert.deepEqual(f.callbacks, [3, 3]); assert.equal(f.volume.value, 40);
+      assert.deepEqual(f.sent(), [{ level: 6 }]); return;
     } else {
       assert.notEqual(result[2], 0);
       if (mode === 'pause') {
@@ -3902,18 +3906,29 @@ for (const first of [true, false]) {
     assert.ok(Object.values(await p).every(v => v !== 0));
     assert.deepEqual(f.callbacks.sort(), [2, 3, 5]);
   });
-  test('F2 rapid busy writes ' + first, async t => {
+  test('D2 rapid latest writes ' + first, async t => {
     const f = await sliderFixture(t);
     const [a, b] = first ? [5, 3] : [3, 5];
     const p = f.dispatch([[a, 25]], {});
     await f.accept();
-    for (const iid of [b, a, b]) {
-      const response = await f.dispatch([[iid, 40]], {});
-      assert.equal(response[iid], f.hap.HAPStatus.RESOURCE_BUSY);
-    }
-    f.read(); assert.equal((await p)[a], 0); await flush();
+    const firstHigh = f.dispatch([[b, 40]], {}); await flush();
+    const secondHigh = f.dispatch([[a, 40]], {}); await flush();
+    const last = f.dispatch([[b, 40]], {}); await flush();
+    assert.deepEqual(f.callbacks, [b, a]);
+    assert.equal((await firstHigh)[b], f.hap.HAPStatus.RESOURCE_BUSY);
+    assert.equal((await secondHigh)[a], f.hap.HAPStatus.RESOURCE_BUSY);
     assert.deepEqual(f.sent(), [setLow]);
+    f.read(); assert.equal((await p)[a], 0); await flush();
+    assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
     assert.equal(f.brightness.value, 22); assert.equal(f.volume.value, 22);
+    if (first) {
+      f.read(highPair); await flush(); assert.equal(f.callbacks.length, 3); await f.accept();
+    } else {
+      await f.accept(); assert.equal(f.callbacks.length, 3); f.read(highPair);
+    }
+    assert.equal((await last)[b], 0);
+    assert.deepEqual(f.callbacks, [b, a, a, b]);
+    assert.deepEqual([f.volume.value, f.brightness.value], [40, 40]);
   });
 }
 
@@ -4018,7 +4033,10 @@ for (const mode of ['external', 'nested', 'shutdown', 'pause']) {
     const p = await f.dispatch(mode === 'nested' ? [[5, 29]] : [[5, 29], [2, 0]], {});
     assert.equal(p[5], 0);
     if (mode === 'nested') {
-      assert.equal((await nested)[3], f.hap.HAPStatus.RESOURCE_BUSY);
+      await f.accept(); f.read(highPair);
+      assert.equal((await nested)[3], 0);
+      assert.deepEqual([f.brightness.value, f.volume.value], [40, 40]);
+      assert.deepEqual(f.sent(), [{ level: 6 }]); return;
     } else {
       assert.notEqual(p[2], 0);
     }
@@ -4116,3 +4134,543 @@ test('D1 mixed restricted authority never follows another speaker layout or Debu
   assert.ok(events.some(m => m.endsWith('layout Playback grouped, Volume grouped')));
   assert.doesNotMatch(events.join(), /SYNTHETIC|PRIVATE|22%|25%/);
 });
+
+
+// Rapid standalone admission uses real HAP above and below. These internal options additionally
+// expose the exact coordinator result, absolute clock and cancellation boundary.
+function rapidOrigin() {
+  const accessory = {};
+  const volumeOwner = recipient => recipient === accessory;
+  return { accessory, volumeOwner, connection: {}, signal: new AbortController().signal };
+}
+
+for (const remaining of [3001, 3000, 2999, 1, 0]) {
+  test('RV14 original budget remaining ' + remaining, async t => {
+    const f = await combinedFixture(t), key = rapidOrigin();
+    const publish = t.mock.method(f.lane(), 'publishVolume');
+    const active = f.request(25, key);
+    await f.accept();
+    const last = f.request(remaining <= 1 ? 25 : 40, key);
+    await flush();
+    f.advance(5000 - Math.max(remaining, 1), false); f.read();
+    assert.deepEqual(await active, confirmed);
+    if (remaining === 0) {
+      f.advance(1, false);
+    }
+    await flush();
+    if (remaining >= 3000) {
+      assert.equal(publish.mock.calls[1].arguments[2].deadline, 5000);
+      await f.accept(); f.read(highPair);
+      assert.deepEqual(await last, confirmed);
+    } else {
+      assert.equal(publish.mock.callCount(), 1);
+      assert.deepEqual(await last, remaining === 1 ? satisfied : denied('timeout'));
+      assert.deepEqual(f.sent(), [setLow]);
+    }
+  });
+}
+
+test('RV14 promotion validation time counts before handoff', async t => {
+  const f = await combinedFixture(t), key = rapidOrigin();
+  const active = f.request(25, key); await f.accept();
+  const last = f.request(40, key); await flush();
+  f.advance(2000); f.read(); await active;
+  f.onSchedule(() => f.advance(1, false));
+  assert.deepEqual(await last, denied('timeout'));
+  assert.deepEqual(f.sent(), [setLow]);
+});
+
+for (const value of [22, 25, 29, 30, 0]) {
+  test('RV06 latest return or rejected intent ' + value, async t => {
+    const f = await sliderFixture(t);
+    const active = f.write(25); await f.accept();
+    const stale = f.dispatch([[5, 40]], {}); await flush();
+    const latest = f.write(value); await flush();
+    assert.equal(f.callbacks[0], 5);
+    assert.equal((await stale)[5], f.hap.HAPStatus.RESOURCE_BUSY);
+    f.read(); assert.equal((await active)[3], 0);
+    assert.equal((await latest)[3] === 0, value >= 22 && value < 30);
+    await flush(); assert.deepEqual(f.sent(), [setLow]); assert.equal(f.callbacks.length, 3);
+  });
+}
+
+test('RV08 separate Brightness shares the native pending slot', async t => {
+  const f = await sliderFixture(t, { layout: bothSeparate });
+  const active = f.dispatch([[5, 25]], {}); await f.accept();
+  const last = f.write(40); await flush(); f.read(); await active; await f.accept(); f.read(highPair);
+  assert.equal((await last)[3], 0); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+  assert.deepEqual([f.volume.value, f.brightness.value], [40, 40]);
+});
+
+for (const failure of ['missing ACK', 'no feedback', 'mismatch', 'refused', 'headphones', 'offline', 'close',
+  'capability', 'replacement', 'credentials', 'rotation', 'stop', 'retire']) {
+  test('RV13 pending discarded on ' + failure, async t => {
+    const f = await sliderFixture(t);
+    if (failure === 'rotation') {
+      f.advance(239999);
+    }
+    const active = f.write(25); await flush();
+    const later = f.dispatch([[5, 40]], {}); await flush();
+    if (failure !== 'missing ACK' && failure !== 'refused') {
+      await f.accept();
+    }
+    switch (failure) {
+    case 'missing ACK': f.read(); f.advance(3000); break;
+    case 'no feedback': f.advance(5000); break;
+    case 'mismatch': f.read(highPair); break;
+    case 'refused': await f.accept(128); break;
+    case 'offline': f.online('offline'); f.ready(); break;
+    case 'headphones': f.output({ ...speaker, connected: [{}] }); f.output(); break;
+    case 'close': f.wire().client.emit('close'); break;
+    case 'capability': f.boxes[0].generation = undefined; await f.c.discover(); break;
+    case 'replacement':
+      f.boxes.push({ id: other.routeId, macAddress: other.macAddress, product: 'tb2', generation: 'tng', features: ['playbackControls'] });
+      await f.c.discover(); break;
+    case 'credentials': f.c.setCredentials({ username: 'REPLACEMENT', password: 'SYNTHETIC' }); break;
+    case 'rotation': f.advance(1); break;
+    case 'retire': f.manager.stop(); break;
+    case 'stop': f.c.stop(); break;
+    }
+    await flush();
+    assert.deepEqual(f.sent(), [setLow]);
+    assert.deepEqual(f.callbacks.sort(), [3, 5]);
+    assert.notEqual((await active)[3], 0); assert.notEqual((await later)[5], 0);
+    f.advance(6000); await flush(); assert.deepEqual(f.sent(), [setLow]);
+  });
+}
+
+for (const mode of ['abort active', 'abort pending', 'revoked after success']) {
+  test('RV15 cancellation ' + mode, async t => {
+    const f = await combinedFixture(t), key = rapidOrigin(), controller = new AbortController();
+    const cancel = { ...key, signal: controller.signal };
+    const p = f.request(25, mode === 'abort active' ? cancel : key); await f.accept();
+    const last = f.request(40, mode === 'abort pending' ? cancel : key); await flush();
+    if (mode === 'revoked after success') {
+      f.read(); assert.deepEqual(await p, confirmed);
+      f.c.setCredentials({ username: 'OTHER', password: 'SYNTHETIC' });
+    } else {
+      controller.abort(); f.read();
+      assert.equal((await p).ok, mode === 'abort pending');
+    }
+    await flush(); assert.deepEqual(f.sent(), [setLow]);
+    assert.equal((await last).delivery, 'not-dispatched');
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  });
+}
+
+for (const first of [true, false]) {
+  test('RV20 competing scene cannot replace pending standalone ' + first, async t => {
+    const f = await sliderFixture(t);
+    const p = f.write(25); await f.accept();
+    const last = f.write(40); await flush();
+    const rows = [[5, 25], [2, 0]];
+    const scene = f.dispatch(first ? rows : rows.reverse(), {}); await flush();
+    assert.deepEqual(f.callbacks.slice().sort(), [2, 5]);
+    assert.ok(Object.values(await scene).every(x => x !== 0));
+    assert.notEqual((await f.dispatch([[2, 0]], {}))[2], 0);
+    assert.ok(Object.values(await f.dispatch([[3, 22], [5, 40]], {})).every(x => x !== 0));
+    f.read(); await p; await flush(); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+    await f.accept(); f.read(highPair);
+    assert.equal((await last)[3], 0); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+  });
+}
+
+test('RV20 active scene rejects standalone adjustment and preserves dependent Play', async t => {
+  const f = await sliderFixture(t);
+  const scene = f.scene(); await f.accept();
+  assert.equal((await f.dispatch([[5, 40]], {}))[5], f.hap.HAPStatus.RESOURCE_BUSY);
+  f.read(); await f.accept(); f.media(false);
+  assert.deepEqual(await scene, { 2: 0, 3: 0 }); assert.deepEqual(f.sent(), [setLow, startPlay]);
+});
+
+test('RV21 authorised priority Pause cancels only the undispatched target', async t => {
+  const f = await sliderFixture(t, { layout: bothSeparate });
+  f.media(false);
+  const active = f.write(25); await flush();
+  const later = f.dispatch([[5, 40]], {}); await flush();
+  const pause = f.dispatch([[4, false]], {}); await flush();
+  assert.notEqual((await later)[5], 0);
+  await f.accept(); assert.deepEqual(f.sent(), [setLow, pauseNow]);
+  f.read(); await f.accept(); f.media(true);
+  assert.equal((await pause)[4], 0); assert.equal((await active)[3], 0);
+  assert.deepEqual(f.sent(), [setLow, pauseNow]);
+});
+
+test('RV18 invalid origin and unauthorised Pause cannot withdraw a pending intention', async t => {
+  const f = await combinedFixture(t), key = rapidOrigin();
+  const active = f.request(25, key); await f.accept();
+  const last = f.request(40, key); await flush();
+  const aborted = new AbortController(); aborted.abort();
+  for (const bad of [{ ...key, accessory: {} }, { ...key, connection: undefined }, rapidOrigin(), { ...key, signal: aborted.signal }]) {
+    assert.equal((await f.request(30, bad)).ok, false);
+    assert.equal((await f.pause(bad)).ok, false);
+  }
+  assert.equal((await f.pause(key, other)).ok, false);
+  assert.equal((await f.request(25, key, other)).ok, false);
+  f.read(); await active; await flush();
+  assert.deepEqual(f.sent(), [setLow, { level: 6 }]); await f.accept(); f.read(highPair);
+  assert.deepEqual(await last, confirmed);
+});
+
+test('RV18 a different presentation and missing connection cannot supersede a genuine write', async t => {
+  const f = await sliderFixture(t), foreign = await dispatchFixture(t, f, groupedLayout);
+  const active = f.write(25); await f.accept();
+  const last = f.write(40); await flush();
+  const bad = foreign.dispatch([[5, 25]], {}); await flush();
+  assert.equal(f.callbacks.length, 0); assert.notEqual((await bad)[5], 0);
+  assert.notEqual((await foreign.dispatch([[4, false]], {}))[4], 0);
+  assert.notEqual((await f.dispatch([[5, 25]], undefined))[5], 0);
+  f.read(); await active; await f.accept(); f.read(highPair);
+  assert.equal((await last)[3], 0); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+});
+
+test('RV23 no retry on promotion capacity denial', async t => {
+  const f = await combinedFixture(t, bothSpeakers), key = rapidOrigin();
+  f.ready(other);
+  const active = f.request(25, key); await f.accept();
+  const last = f.request(40, key); await flush();
+  const independent = f.request(25, {}, other); await flush();
+  f.read(); await active; await flush(); assert.deepEqual(await last, denied('busy'));
+  await f.accept(); f.read(lowPair, {}, other); await independent;
+  assert.deepEqual(f.sent(), [setLow, setLow]);
+});
+
+test('RV24 sustained burst retains one listener and no extra deadline timers', async t => {
+  const f = await combinedFixture(t), key = rapidOrigin();
+  const active = f.request(25, key); await f.accept();
+  const jobs = f.jobs.size;
+  let latest;
+  for (let i = 0; i < 250; i++) {
+    const previous = latest;
+    latest = f.request(i % 2 ? 40 : 25, key); await Promise.resolve();
+    if (previous) {
+      assert.deepEqual(await previous, denied('busy'));
+    }
+    assert.equal(f.jobs.size, jobs);
+    assert.equal(getEventListeners(key.signal, 'abort').length, 2);
+  }
+  assert.deepEqual(f.sent(), [setLow]); f.read(); await active; await f.accept(); f.read(highPair);
+  assert.deepEqual(await latest, confirmed);
+  assert.equal(getEventListeners(key.signal, 'abort').length, 0);
+  assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+});
+
+for (const mode of ['active', 'superseded', 'chain']) {
+  test('RV22 reentrant replacement during ' + mode, async t => {
+    const f = await sliderFixture(t);
+    const p = f.write(25); await f.accept();
+    const old = f.dispatch([[5, 40]], {}); await flush();
+    let latest, second;
+    const events = [];
+    f.afterSet.push((iid, code) => {
+      events.push([iid, code]);
+      if (mode === 'chain') {
+        f.afterSet.push((otherIid, otherCode) => {
+          events.push([otherIid, otherCode]);
+          latest = f.write(25);
+        });
+        second = f.dispatch([[5, 40]], {});
+      } else {
+        latest = f.write(25);
+      }
+    });
+    if (mode === 'superseded') {
+      second = f.dispatch([[5, 40]], {}); await flush();
+    }
+    f.read(); await flush();
+    const busy = f.hap.HAPStatus.RESOURCE_BUSY;
+    assert.deepEqual(f.sent(), [setLow]);
+    assert.equal((await p)[3], 0);
+    assert.equal((await old)[5], busy);
+    if (second) {
+      assert.equal((await second)[5], busy);
+    }
+    assert.equal((await latest)[3], 0);
+    assert.deepEqual(events, mode === 'chain' ? [[3, null], [5, busy]] : [mode === 'active' ? [3, null] : [5, busy]]);
+    assert.deepEqual(f.callbacks.sort(), second ? [3, 3, 5, 5] : [3, 3, 5]);
+    assert.deepEqual([f.volume.value, f.brightness.value], [22, 22]);
+  });
+}
+
+for (const first of [true, false]) {
+  test('RV20 a busy Playback callback cannot turn an overlapping scene into a standalone write ' + first, async t => {
+    const f = await sliderFixture(t);
+    const active = f.write(25); await f.accept();
+    const keep = f.write(40); await flush();
+    let scene;
+    f.afterSet.push(() => {
+      scene = f.scene(25, first);
+    });
+    const play = f.dispatch([[2, 0]], {}); await flush();
+    assert.notEqual((await play)[2], 0);
+    f.read(); await flush();
+    assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+    assert.ok(Object.values(await scene).every(x => x !== 0));
+    await f.accept(); f.read(highPair);
+    assert.equal((await active)[3], 0); assert.equal((await keep)[3], 0);
+  });
+}
+
+test('RV03 separate slider first request dispatches immediately', async t => {
+  const f = await sliderFixture(t, { layout: bothSeparate });
+  const p = f.dispatch([[5, 40]], {}); await flush();
+  assert.deepEqual(f.sent(), [{ level: 6 }]);
+  f.read(highPair); await f.accept(); assert.equal((await p)[5], 0);
+  assert.deepEqual([f.brightness.value, f.volume.value], [40, 40]);
+});
+
+test('RV16 level permission withdrawn at promotion prevents lifecycle handoff', async t => {
+  const { VolumeAuthority } = await import('../dist/toniebox/volumeGrant.js');
+  const f = await combinedFixture(t), key = rapidOrigin();
+  const publish = t.mock.method(f.lane(), 'publishVolume');
+  const active = f.request(25, key); await f.accept();
+  const last = f.request(40, key); await flush();
+  f.read(); assert.deepEqual(await active, confirmed);
+  t.mock.method(VolumeAuthority, 'signal', () => undefined);
+  await flush(); assert.equal(publish.mock.callCount(), 1);
+  assert.deepEqual(await last, denied('not-authorised')); assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('RV21 missing Playback authority cannot cancel a retained target', async t => {
+  const f = await speakerFixture(t), key = rapidOrigin();
+  const active = f.request(25, key); await f.accept();
+  const last = f.request(40, key); await flush();
+  assert.deepEqual(await f.c.requestPlayback(main, 'pause', key), publishFailed('not-authorised'));
+  f.read(); await active; await f.accept(); f.read(highPair);
+  assert.deepEqual(await last, confirmed);
+});
+
+test('RV24 HAP burst settles every displaced SET once across both surfaces', async t => {
+  const f = await sliderFixture(t);
+  const active = f.write(25); await f.accept();
+  let last;
+  for (let i = 0; i < 100; i++) {
+    const previous = last, iid = i % 2 ? 3 : 5;
+    last = f.dispatch([[iid, i % 2 ? 40 : 25]], {}); await flush();
+    if (previous) {
+      assert.equal((await previous)[8 - iid], f.hap.HAPStatus.RESOURCE_BUSY);
+    }
+    assert.equal(f.callbacks.length, i);
+  }
+  f.read(); await active; await f.accept(); f.read(highPair);
+  assert.equal((await last)[3], 0);
+  assert.equal(f.callbacks.length, 101);
+  assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+});
+
+// Retain the R1 collection controls. Recipient retirement below uses installed HAP SET dispatch.
+test('R2 aborted before retention leaves the older valid recipient alone', async t => {
+  const f = await combinedFixture(t), key = rapidOrigin(), ac = new AbortController();
+  const a = f.request(25, key); await f.accept();
+  const b = f.request(40, key); await flush();
+  const x = f.request(30, { ...key, signal: ac.signal }); ac.abort();
+  assert.equal((await x).ok, false); f.read(); await a; await f.accept(); f.read(highPair);
+  assert.deepEqual(await b, confirmed); assert.deepEqual(f.sent(), [setLow, { level: 6 }]);
+});
+test('R2 expiry before retention also expires both predecessors', async t => {
+  const f = await combinedFixture(t), key = rapidOrigin();
+  const a = f.request(25, key); await f.accept();
+  const b = f.request(40, key); await flush();
+  const x = f.request(25, key); f.advance(5000, false); await flush(); f.advance(0);
+  assert.deepEqual(await x, denied('timeout')); assert.deepEqual(await b, denied('busy'));
+  assert.deepEqual(await a, denied('timeout', 'uncertain', true)); assert.deepEqual(f.sent(), [setLow]);
+});
+for (const cause of ['output', 'session', 'grant']) {
+  test('R2 ownership revoked during collection ' + cause, async t => {
+    const f = await combinedFixture(t), key = rapidOrigin();
+    const p = f.request(25, key); await f.accept();
+    const q = f.request(40, key); await flush();
+    const x = f.request(25, key);
+    if (cause === 'output') {
+      f.output({ ...speaker, connected: [{}] }); f.output();
+    } else if (cause === 'session') {
+      f.wire().client.emit('close');
+    } else {
+      f.c.setCredentials({ username: 'OTHER', password: 'SYNTHETIC' });
+    }
+    await flush(); f.advance(5000);
+    const results = await Promise.all([p, q, x]);
+    assert.ok(results.every(r => !r.ok)); assert.deepEqual(f.sent(), [setLow]);
+  });
+}
+
+async function publicationHost(t, roles, layout = bothSeparate) {
+  const f = await combinedFixture(t), notices = [], publications = [];
+  const gates = Object.fromEntries(roles.map(role => [role, Promise.withResolvers()]));
+  f.notice = (...args) => notices.push(args);
+  f.publication = (box, { Service: S }) => {
+    const role = box.getService(S.SmartSpeaker) ? 'primary' : box.getService(S.Lightbulb) ? 'slider' : 'playback';
+    publications.push(role);
+    if (gates.throw && role === 'slider') {
+      throw Error('synthetic');
+    }
+    return gates[role]?.promise;
+  };
+  const h = await dispatchFixture(t, f, layout);
+  const set = (id, value) => h.dispatch([[id, value]], {}).then(result => result[id]);
+  const blocked = async (id, value) => {
+    const before = h.callbacks.length;
+    const response = set(id, value);
+    assert.deepEqual(h.callbacks.slice(before), [id]);
+    assert.equal(await response, h.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  };
+  return { ...f, ...h, notices, publications, gates, set, blocked };
+}
+
+test('R2 P01 void primary is eligible synchronously before the next publication returns', async t => {
+  const f = await combinedFixture(t);
+  let primary, response;
+  f.publication = (box, { Service: S, Characteristic: C }) => {
+    if (box.getService(S.SmartSpeaker)) {
+      primary = box;
+    } else if (!response) {
+      const server = primary._associatedHAPAccessory;
+      server.aid = 1;
+      primary.getService(S.SmartSpeaker).getCharacteristic(C.Volume).iid = 3;
+      response = new Promise(resolve => server.handleSetCharacteristics({}, { characteristics: [{ aid: 1, iid: 3, value: 25 }] },
+        (error, result) => resolve(error ?? result.characteristics[0].status)));
+    }
+  };
+  await nativeHost(t, f, true, bothSeparate);
+  assert.deepEqual(f.sent(), [setLow]); await f.accept(); f.read(); assert.equal(await response, 0);
+});
+
+for (const layout of [groupedLayout, bothSeparate]) {
+  test('R2 P02 P04 P12 P14 primary controls all surfaces ' + layout.playbackSwitch, async t => {
+    const f = await publicationHost(t, ['primary'], layout);
+    await f.blocked(3, 25); await f.blocked(5, 40); await f.blocked(4, true); await f.blocked(2, 0);
+    f.gates.primary.resolve(); await flush(); assert.deepEqual(f.sent(), []);
+    const active = f.set(5, 25); await f.accept(); f.read(); assert.equal(await active, 0);
+    assert.equal(await f.set(3, 25), 0);
+    const play = f.set(4, true); await f.accept(); f.media(false); assert.equal(await play, 0);
+    assert.deepEqual(f.sent(), [setLow, startPlay]);
+    assert.equal(f.brightness.value, 22); assert.equal(f.volume.value, 22);
+  });
+}
+
+test('R2 P03 P05 P14 P15 no retry, waiting commands or extra timers for pending slider', async t => {
+  const f = await publicationHost(t, ['slider']);
+  f.read(); await flush();
+  await f.refresh(); // Arm existing presentation expiry timers before counting command work.
+  const submissions = t.mock.method(f.c, 'requestSpeakerVolume');
+  const count = f.jobs.size;
+  for (let i = 0; i < 32; i++) {
+    await f.blocked(5, 40); await f.refresh();
+  }
+  assert.equal(f.brightness.value, 22); assert.equal(f.volume.value, 22);
+  assert.equal(f.publications.length, 3); assert.equal(f.jobs.size, count);
+  f.gates.slider.resolve(); await flush(); assert.deepEqual(f.sent(), []);
+  assert.equal(submissions.mock.callCount(), 0);
+  const active = f.set(5, 40); await f.accept(); f.read(highPair);
+  assert.equal(await active, 0); assert.deepEqual(f.sent(), [{ level: 6 }]);
+  assert.equal(f.brightness.value, 40); assert.equal(f.volume.value, 40);
+});
+
+test('R2 P06 P09 late child fulfilment after primary rejection cannot restore ownership', async t => {
+  const f = await publicationHost(t, ['primary', 'slider']);
+  f.gates.primary.reject(Error('synthetic')); await flush();
+  assert.equal(f.notices.length, 1); assert.notEqual(f.volume.statusCode, 0);
+  f.gates.slider.resolve(); await f.refresh();
+  await f.blocked(5, 40); await f.blocked(3, 25); await f.blocked(4, true);
+  assert.deepEqual(f.sent(), []); assert.equal(f.publications.length, 3);
+});
+
+for (const phase of ['independent', 'collection']) {
+  test('R2 P07 supplementary rejection preserves primary ' + phase, async t => {
+    const f = await publicationHost(t, ['slider']);
+    const active = f.set(3, 25); await f.accept();
+    const waiting = f.set(3, 40); await flush();
+    f.gates.slider.reject(Error('synthetic'));
+    if (phase === 'collection') {
+      await f.blocked(5, 25);
+    }
+    await flush(); f.read(); await flush();
+    assert.deepEqual(f.sent(), [setLow, { level: 6 }]); await f.accept(); f.read(highPair);
+    assert.equal(await active, 0); assert.equal(await waiting, 0);
+    await f.blocked(5, 40); assert.equal(f.notices.length, 1);
+    assert.equal(f.callbacks.length, phase === 'collection' ? 4 : 3);
+  });
+}
+
+test('R2 P08 separate publication rejection inside active primary callback', async t => {
+  const f = await publicationHost(t, ['slider']);
+  const pub = t.mock.method(f.wire().client, 'publish');
+  const active = f.set(3, 25); await f.accept();
+  const submissions = t.mock.method(f.c, 'requestSpeakerVolume');
+  const waiting = f.set(5, 40); await flush();
+  const beforeFeedback = [...f.callbacks];
+  f.afterSet.push(() => f.gates.slider.reject(Error('synthetic')));
+  const handoff = t.mock.method(f.lane(), 'publishVolume');
+  f.read(); await flush();
+  t.diagnostic(JSON.stringify({ calls: pub.mock.callCount(), sent: f.sent(), callbacks: f.callbacks, beforeFeedback }));
+  assert.equal(await active, 0); assert.equal(f.notices.length, 1);
+  assert.equal(handoff.mock.callCount(), 0); assert.equal(pub.mock.callCount(), 1);
+  assert.deepEqual(f.sent(), [setLow]); assert.deepEqual(beforeFeedback, [5]);
+  assert.equal(await waiting, f.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.deepEqual(f.callbacks, [5, 3]); assert.equal(submissions.mock.callCount(), 0);
+});
+
+for (const phase of ['collection', 'retained', 'callback', 'active slider', 'stop', 'replace']) {
+  test('R2 retirement of eligible HAP writes ' + phase, async t => {
+    const f = await publicationHost(t, []);
+    const active = f.set(phase === 'active slider' ? 5 : 3, 25); await f.accept();
+    const waiting = f.set(phase === 'active slider' ? 3 : 5, 40);
+    if (phase !== 'collection') {
+      await flush();
+    }
+    if (phase === 'callback') {
+      f.afterSet.push(() => f.manager.stop());
+    } else {
+      f.manager.stop();
+    }
+    await flush(); f.read(); await flush();
+    assert.deepEqual(f.sent(), [setLow]); assert.notEqual(await waiting, 0);
+    assert.equal((await active) === 0, phase === 'callback');
+    assert.equal(f.callbacks.length, 2);
+    if (phase === 'replace') {
+      const h = await dispatchFixture(t, f, bothSeparate);
+      await f.blocked(5, 40); assert.equal((await h.dispatch([[3, 25]], {}))[3], 0);
+      assert.deepEqual(f.sent(), [setLow]);
+    }
+  });
+}
+
+test('R2 P10 stopped presentation cannot regain eligibility after replacement', async t => {
+  const f = await publicationHost(t, ['primary', 'slider']);
+  f.manager.stop();
+  const h = await dispatchFixture(t, { ...f, publication: undefined }, bothSeparate);
+  f.gates.primary.resolve(); f.gates.slider.resolve(); await flush();
+  await f.blocked(3, 25); await f.blocked(5, 40); await f.blocked(4, true);
+  assert.deepEqual(f.sent(), []);
+  const current = h.dispatch([[3, 25]], {}); await f.accept(); f.read();
+  assert.equal((await current)[3], 0); assert.deepEqual(f.sent(), [setLow]);
+});
+
+test('R2 P11 thrown slider publication faults once without retiring primary', async t => {
+  const f = await publicationHost(t, ['throw']);
+  await f.blocked(5, 25); await f.refresh(); assert.equal(f.notices.length, 1);
+  const active = f.set(3, 25); await f.accept(); f.read();
+  assert.equal(await active, 0); assert.deepEqual(f.sent(), [setLow]);
+});
+
+for (const reject of [false, true]) {
+  test('R2 P12 separate Playback blocked until fulfilment, rejection=' + reject, async t => {
+    const f = await publicationHost(t, ['playback']);
+    const active = f.set(3, 25); await f.accept();
+    const waiting = f.set(3, 40); await flush();
+    await f.blocked(4, false);
+    if (reject) {
+      f.gates.playback.reject(Error('synthetic'));
+    } else {
+      f.gates.playback.resolve();
+    }
+    await flush(); f.read(); await flush(); await f.accept(); f.read(highPair);
+    assert.equal(await active, 0); assert.equal(await waiting, 0);
+    if (reject) {
+      await f.blocked(4, true); assert.equal(f.notices.length, 1);
+    } else {
+      const play = f.set(4, true); await f.accept(); f.media(false); assert.equal(await play, 0);
+    }
+    assert.deepEqual(f.sent(), [setLow, { level: 6 }, ...reject ? [] : [startPlay]]);
+  });
+}

@@ -63,6 +63,8 @@ export interface ProductionChange {
 /** Private identity precondition, never diagnostic data. Copied at request admission. */
 /** Ephemeral HAP identities. Neither object is a client ID or a transaction identifier. */
 export interface CommandOptions {
+  /** Stable only within one logical presentation. Never a permission or a scene origin. */
+  readonly volumeOwner?: (recipient: object, action: 'volume' | PlaybackAction) => boolean;
   readonly signal?: AbortSignal;
   readonly accessory?: object;
   readonly connection?: object;

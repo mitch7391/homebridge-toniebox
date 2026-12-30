@@ -1400,27 +1400,37 @@ test('production external SmartSpeaker (real installed HAP, synthetic offline ho
       assert.equal(f.commands.length, 1);
     });
   }
-  await t.test('independent devices have separate pending guards and publication failure cancels once', async () => {
-    const pending = defer(), publication = defer();
-    const f = await controls(() => pending.promise, { publish: () => publication.promise });
-    const second = device('SECOND', 'SECOND_MAC'); f.inventory = inventory([device(), second]);
-    f.reader.getDevice = id => {
-      const result = observation('playing', id === 'SECOND' ? second : device());
-      result.state.topics = { 'online-state': { session: 1, value: { onlineState: 'connected' } } }; return result;
-    };
-    await f.refresh(); const other = f.accessory(1).getService(S.Switch).getCharacteristic(C.On);
-    let firstCount = 0, secondCount = 0;
-    switchOn(f).emit('set', false, status => {
-      firstCount++; assert.equal(status, H.SERVICE_COMMUNICATION_FAILURE);
+  for (const blocked of [true, false]) {
+    const name = blocked ? 'unresolved publications reject independent writes once' : 'independent device guards cancel once at shutdown';
+    await t.test(name, async () => {
+      const pending = defer(), publication = defer();
+      const f = await controls(() => pending.promise, { publish: () => blocked ? publication.promise : undefined });
+      const second = device('SECOND', 'SECOND_MAC'); f.inventory = inventory([device(), second]);
+      f.reader.getDevice = id => {
+        const result = observation('playing', id === 'SECOND' ? second : device());
+        result.state.topics = { 'online-state': { session: 1, value: { onlineState: 'connected' } } }; return result;
+      };
+      await f.refresh(); const other = f.accessory(1).getService(S.Switch).getCharacteristic(C.On);
+      let firstCount = 0, secondCount = 0;
+      switchOn(f).emit('set', false, status => {
+        firstCount++; assert.equal(status, H.SERVICE_COMMUNICATION_FAILURE);
+      });
+      other.emit('set', false, status => {
+        secondCount++; assert.equal(status, H.SERVICE_COMMUNICATION_FAILURE);
+      });
+      assert.equal(f.commands.length, blocked ? 0 : 2);
+      if (blocked) {
+        assert.equal(firstCount, 1); assert.equal(secondCount, 1);
+        publication.reject(new Error('PRIVATE'));
+      } else {
+        assert.equal(firstCount, 0); assert.equal(secondCount, 0);
+        f.manager.stop();
+      }
+      await drain(); assert.equal(firstCount, 1); assert.equal(secondCount, 1);
+      pending.resolve({ ok: true, outcome: 'confirmed' }); await drain();
+      assert.equal(firstCount, 1); assert.equal(secondCount, 1); await unavailable(switchOn(f)); await unavailable(other);
     });
-    other.emit('set', false, status => {
-      secondCount++; assert.equal(status, H.SERVICE_COMMUNICATION_FAILURE);
-    });
-    assert.equal(f.commands.length, 2);
-    publication.reject(new Error('PRIVATE')); await drain(); assert.equal(firstCount, 1); assert.equal(secondCount, 1);
-    pending.resolve({ ok: true, outcome: 'confirmed' }); await drain();
-    assert.equal(firstCount, 1); assert.equal(secondCount, 1); await unavailable(switchOn(f)); await unavailable(other);
-  });
+  }
 
   // Actual Characteristic -> Service -> Accessory filtering, with only the server dispatch
   // sink substituted. No socket, subscription delivery or Apple Home rendering is simulated.
