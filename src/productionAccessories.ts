@@ -1,5 +1,5 @@
 import type { API, Characteristic, PlatformAccessory } from 'homebridge';
-import type { AccountCoordinator, PlaybackRequestResult, PlaybackTarget, ProductionInventory } from './toniebox/accountCoordinatorTypes.js';
+import type { AccountCoordinator, CommandOptions, PlaybackRequestResult, PlaybackTarget, ProductionInventory } from './toniebox/accountCoordinatorTypes.js';
 import { PLUGIN_NAME } from './settings.js';
 
 export type ProductionReader = Pick<AccountCoordinator, 'getProductionInventory' | 'getDevice'>
@@ -23,9 +23,11 @@ type Role = 'playback' | 'slider';
 interface Recipient {
   readonly accessory: PlatformAccessory;
   published?: boolean;
+  commandsReady?: boolean;
   failed?: boolean;
 }
 interface Surface {
+  writes?: AbortController;
   readonly characteristic: Characteristic;
   readonly recipient: Recipient;
   recovery: boolean;
@@ -76,7 +78,7 @@ interface DeviceVolume extends PresentationSlot<number> {
   readonly power: PresentationSlot<boolean>;
   owner?: number;
   order?: number;
-  pending?: { recipient: Recipient; cancel?: () => void };
+  readonly ownerKey: NonNullable<CommandOptions['volumeOwner']>;
 }
 
 interface ControlObservation {
@@ -269,9 +271,15 @@ export class ProductionAccessories implements ProductionPresentation {
     const route = inventory.devices.find(d => productionAccessoryUuid(this.#api, inventory.accountUuid, d.macAddress) === entry.uuid);
     return route && { accountUuid: inventory.accountUuid, routeId: route.routeId, macAddress: route.macAddress };
   }
+  // Separate controls depend on the primary, never the reverse. Publication dispatch
+  // still permits presentation reads while a compatibility promise is outstanding.
+  #commandReady(entry: Entry, recipient?: Recipient): recipient is Recipient {
+    return !this.#stopped && !entry.failed && !!entry.primary?.commandsReady
+      && !!recipient?.commandsReady && !recipient.failed;
+  }
   #ownsWrite(entry: Entry, pending: PendingWrite): boolean {
     const target = this.#commandTarget(entry);
-    return !this.#stopped && !entry.failed && !pending.recipient.failed && !!pending.recipient.published
+    return this.#commandReady(entry, pending.recipient)
       && (entry.pending === pending || entry.pause === pending) && !!target
       && target.accountUuid === pending.target.accountUuid && target.routeId === pending.target.routeId
       && target.macAddress === pending.target.macAddress;
@@ -333,7 +341,7 @@ export class ProductionAccessories implements ProductionPresentation {
     }
     // Reserve before invoking inventory getters or dependency callbacks.
     const recipient = fromSwitch ? entry.playback : entry.primary;
-    if (!recipient?.published || recipient.failed) {
+    if (!this.#commandReady(entry, recipient)) {
       callback(H.SERVICE_COMMUNICATION_FAILURE); return;
     }
     const pending: PendingWrite = { recipient, target: { accountUuid: '', routeId: '', macAddress: '' },
@@ -368,7 +376,7 @@ export class ProductionAccessories implements ProductionPresentation {
         }
       }
       const result = request.call(reader, { ...target }, value === C.PLAY ? 'play' : 'pause', {
-        signal: pending.controller.signal, accessory: recipient.accessory, connection,
+        signal: pending.controller.signal, accessory: recipient.accessory, connection, volumeOwner: entry.volume?.ownerKey,
       });
       this.#event(entry, 'Playback submitted');
       void Promise.resolve(result).then(outcome => {
@@ -972,7 +980,18 @@ export class ProductionAccessories implements ProductionPresentation {
     const { Characteristic: C, Service: S } = this.#api.hap;
     const characteristic = entry.primary.accessory.getService(S.SmartSpeaker)!.getCharacteristic(C.Volume);
     const native = { characteristic, recipient: entry.primary, recovery: true };
-    const volume: DeviceVolume = { native, power: {} };
+    const volume: DeviceVolume = {
+      native, power: {},
+      ownerKey: (accessory, action) => {
+        // Overlap only. While Playback owns its callback it can reject a scene's Play locally,
+        // leaving the coordinator unable to classify its Volume component as standalone.
+        if (action === 'volume' && (entry.pending || entry.pause)) {
+          return false;
+        }
+        const separate = action === 'volume' ? volume.brightness?.recipient : entry.playback;
+        return [entry.primary, separate].some(r => this.#commandReady(entry, r) && r.accessory === accessory);
+      },
+    };
     entry.volume = volume;
     this.#bindVolume(entry, volume, native);
     if (entry.settings.volumeSlider === 'grouped') {
@@ -1055,35 +1074,26 @@ export class ProductionAccessories implements ProductionPresentation {
       callback(null, value);
     });
     characteristic.on('set', (value, callback, _context, connection) => {
-      const busy = !!volume.pending;
-      const controller = new AbortController();
+      // The coordinator owns overlap. Retiring a surface cancels both its active and waiting writes.
+      const { signal } = surface.writes ??= new AbortController();
       let settled = false;
-      const pending: { recipient: Recipient; cancel?: () => void } = { recipient };
       const finish = (status: number | null): void => {
         if (settled) {
           return;
         }
         settled = true;
-        controller.abort();
         try {
           callback(status);
         } catch { /* Never call a throwing host twice. */ } finally {
           // HAP synchronously caches the request inside callback. Re-read after all nested changes.
           this.#syncVolume(entry);
-          if (volume.pending === pending) {
-            volume.pending = undefined;
-          }
         }
       };
       const cancel = (): void => finish(H.SERVICE_COMMUNICATION_FAILURE);
-      if (!busy) {
-        pending.cancel = cancel; volume.pending = pending;
-      } else {
-        // Still register competing intent with D.2. An aborted signal cannot acquire a publication.
-        controller.abort();
-      }
       try {
-        this.#assertRecipient(recipient);
+        if (!this.#commandReady(entry, recipient)) {
+          cancel(); return;
+        }
         const reader = this.#reader;
         const target = this.#commandTarget(entry);
         if (!target || !reader?.requestSpeakerVolume || settled) {
@@ -1091,21 +1101,19 @@ export class ProductionAccessories implements ProductionPresentation {
         }
         // Forward even invalid percentages before rejection so a visible invalid intent withholds Play.
         const result = reader.requestSpeakerVolume(target, typeof value === 'number' ? value : NaN, {
-          signal: controller.signal, accessory: recipient.accessory, connection,
+          signal, accessory: recipient.accessory, connection, volumeOwner: volume.ownerKey,
         });
-        this.#event(entry, busy ? 'Volume busy' : 'Volume submitted');
+        this.#event(entry, 'Volume submitted');
         void result.then(outcome => {
           if (settled) {
             return;
           }
           const current = this.#commandTarget(entry);
-          if (recipient.failed || !current || !this.#sameTarget(target, current)) {
+          if (signal.aborted || recipient.failed || !current || !this.#sameTarget(target, current)) {
             cancel(); return;
           }
-          if (!busy) {
-            this.#outcome(entry, 'Volume', outcome);
-          }
-          finish(busy ? H.RESOURCE_BUSY : this.#writeStatus(outcome));
+          this.#outcome(entry, 'Volume', outcome);
+          finish(this.#writeStatus(outcome));
         }).catch(cancel);
       } catch {
         cancel();
@@ -1342,7 +1350,12 @@ export class ProductionAccessories implements ProductionPresentation {
   #fault(entry: Entry): void {
     this.#cancelWrite(entry);
     if (entry.volume) {
-      entry.volume.pending?.cancel?.();
+      for (const surface of [entry.volume.native, entry.volume.brightness]) {
+        if (surface) {
+          surface.writes?.abort();
+          surface.writes = undefined;
+        }
+      }
       this.#faultVolume(entry.volume);
     }
     entry.controlGeneration++;
@@ -1389,8 +1402,8 @@ export class ProductionAccessories implements ProductionPresentation {
         owner.failed = true;
         this.#fault(owner);
       } else if (recipient) {
-        if (owner.volume?.pending?.recipient === recipient) {
-          owner.volume.pending.cancel?.();
+        if (owner.volume?.brightness?.recipient === recipient) {
+          owner.volume.brightness.writes?.abort();
         }
         this.#sync(owner);
       }
@@ -1422,7 +1435,18 @@ export class ProductionAccessories implements ProductionPresentation {
       if (!role) {
         entry.published = true;
       }
-      void Promise.resolve(returned).catch(fail);
+      const dispatched = recipient;
+      const ready = (): void => {
+        const current = role === 'slider' ? owner.volume?.brightness?.recipient : role === 'playback' ? owner.playback : owner.primary;
+        if (!this.#stopped && !owner.failed && !dispatched.failed && this.#entries.get(device) === owner && current === dispatched) {
+          dispatched.commandsReady = true;
+        }
+      };
+      if (returned === undefined) {
+        ready();
+      } else {
+        void Promise.resolve(returned).then(ready, fail);
+      }
     } catch {
       fail();
     }
